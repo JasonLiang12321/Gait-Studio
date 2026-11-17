@@ -1,0 +1,787 @@
+"""Gait editing model (Goal 3). Headless and testable; the viewer only calls into this.
+
+Rules (follow from contracts A5, A6 and A8):
+- Only authored left-step keyframes (phase in [0, 0.5)) are edited. Mirrored keyframes are
+  read-only views of their source.
+- A foot is editable in a keyframe if it is in swing there, or if the keyframe sits exactly at
+  that foot's touchdown (that pose defines where the foot lands). In every other stance
+  keyframe the engine's pivot lock decides the foot, so its handle is locked.
+- Each step has the four key poses (contact, down, passing, up). Their phases come from the
+  contact timing (`gait.key_pose_phases`) and follow every timing edit; they can't be deleted
+  or moved. Extra keyframes ("in-betweens") can be added, moved and deleted freely.
+- A keyframe marked `follows` (every pose of a new stride but Contact) copies the previous
+  keyframe, re-planted, after every edit, until it's edited itself: each pose starts where the
+  one before it ended.
+- Every edit is validated; a failed edit leaves the gait untouched. Each call is one undo step,
+  except a drag (begin_drag ... end_drag), which is one step in total.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import dataclasses
+import threading
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+from gait_studio import gait as G
+from gait_studio.defaults import DEFAULT_PATH
+from gait_studio.engine import FootPose, Trajectory, anchor_trajectory, lift_above_floor
+from gait_studio.g1 import (FOOT_BODY, HAND_SITE, JOINT_GROUPS, JOINT_INDEX, LEG_JOINTS,
+                            PELVIS_FIELDS, SIDES)
+from gait_studio.gait import (INBETWEEN_LABEL, KEY_POSES, Anchor, Gait, GaitValidationError,
+                              Keyframe, Timing, is_key_pose, key_pose_phases)
+from gait_studio.ik import LimbIK
+from gait_studio.robot import Robot, quat_from_rpy, rpy_from_quat
+
+UNDO_LIMIT = 200
+PHASE_RES = 1e-3
+ROLL_MAX = (0.2, 0.35)  # rad: heel strike / toe off at full heel-toe roll
+REACH_TOL = 2e-4  # m (orientation counted as 0.1 m/rad): edits stop where IK can't follow
+
+
+@dataclasses.dataclass
+class Reach:
+    """How far a drag got: fraction of the requested move (1 = all of it) and IK error."""
+
+    fraction: float
+    error: float
+
+    @property
+    def limited(self) -> bool:
+        return self.fraction < 0.999
+
+
+def _slerp(q0: np.ndarray, q1: np.ndarray, t: float) -> np.ndarray:
+    q1 = q1 if np.dot(q0, q1) >= 0 else -q1
+    dot = min(1.0, float(np.dot(q0, q1)))
+    th = np.arccos(dot)
+    if th < 1e-6:
+        q = (1 - t) * q0 + t * q1
+    else:
+        q = (np.sin((1 - t) * th) * q0 + np.sin(t * th) * q1) / np.sin(th)
+    return q / np.linalg.norm(q)
+
+
+class EditError(ValueError):
+    """An edit was refused (the gait is unchanged)."""
+
+
+@dataclasses.dataclass
+class FootEditability:
+    editable: bool
+    reason: str
+
+
+class GaitEditor:
+    def __init__(self, robot: Robot, gait: Gait, path: str | Path | None = None,
+                 ik: LimbIK | None = None):
+        self.robot = robot
+        self.ik = ik or LimbIK(robot)
+        self.gait = gait
+        self.path = Path(path) if path else None
+        self._undo: list[Gait] = []
+        self._redo: list[Gait] = []
+        self._in_drag = False
+        self.dirty = False  # unsaved changes
+        self.version: dict[str, int] = {a.name: 0 for a in gait.anchors}
+        self._traj: dict[str, tuple[int, Trajectory]] = {}
+        self._data = robot.new_data()
+        self.lock = threading.RLock()
+        self.notes: list[str] = []  # what normalising a loaded file changed
+        self.auto_plant = True  # keep stance feet on the floor through every pose edit
+        self.last_reach = Reach(1.0, 0.0)
+        self._reference: Gait | None = None  # the default gait, for "revert"
+        self._ref_traj: dict = {}
+        self._normalise()
+
+    @classmethod
+    def open(cls, robot: Robot, path: str | Path, ik: LimbIK | None = None) -> GaitEditor:
+        return cls(robot, G.load(path), path, ik)
+
+    # -- key poses -----------------------------------------------------------------------------
+
+    def _snap_key_poses(self, a: Anchor) -> None:
+        """Put each key pose at its timing-derived phase (refuse if an in-between is there)."""
+        target = key_pose_phases(a.timing)
+        others = [k for k in a.keyframes if not is_key_pose(k)]
+        for k in a.keyframes:
+            if is_key_pose(k):
+                k.phase = target[k.label]
+        for k in others:
+            for label, ph in target.items():
+                if abs(k.phase - ph) < PHASE_RES / 2:
+                    raise EditError(f"this timing puts the {label} pose on the in-between at "
+                                    f"φ = {k.phase:.3f}; move or delete that in-between first")
+
+    def _normalise(self) -> None:
+        """Make every anchor carry the four key poses at their timing phases (on open/load)."""
+        self.notes = []
+        for a in self.gait.anchors:
+            have = {k.label for k in a.keyframes if is_key_pose(k)}
+            before = {k.label: k.phase for k in a.keyframes if is_key_pose(k)}
+            missing = [lbl for lbl in KEY_POSES if lbl not in have]
+            if missing:
+                traj = anchor_trajectory(self.robot, a, ik=self.ik)
+                phases = key_pose_phases(a.timing)
+                for lbl in missing:
+                    a.keyframes = [k for k in a.keyframes
+                                   if abs(k.phase - phases[lbl]) >= PHASE_RES / 2]
+                    pelvis, joints = self.robot.pose_from_qpos(traj.qpos_at(phases[lbl]))
+                    a.keyframes.append(Keyframe(phases[lbl], pelvis, joints, lbl))
+                self.notes.append(f"{a.name}: added key pose(s) {', '.join(missing)} from the loop")
+            try:
+                self._snap_key_poses(a)
+            except EditError:  # an in-between sits on a key pose phase: drop it
+                target = set(key_pose_phases(a.timing).values())
+                a.keyframes = [k for k in a.keyframes if is_key_pose(k) or
+                               all(abs(k.phase - t) >= PHASE_RES / 2 for t in target)]
+                self._snap_key_poses(a)
+                self.notes.append(f"{a.name}: dropped an in-between sitting on a key pose")
+            moved = [lbl for lbl, ph in before.items()
+                     if abs(next(k.phase for k in a.keyframes if k.label == lbl) - ph) > 1e-9]
+            if moved:
+                self.notes.append(f"{a.name}: moved {', '.join(moved)} to match the timing")
+            a.keyframes.sort(key=lambda k: k.phase)
+        G.validate(self.gait)
+        if self.notes:
+            self.dirty = True
+
+    def key_pose_index(self, name: str, label: str) -> int:
+        return next(i for i, k in enumerate(self.keyframes(name)) if k.label == label)
+
+    # -- queries -------------------------------------------------------------------------------
+
+    def anchor(self, name: str) -> Anchor:
+        return self.gait.anchor(name)
+
+    def keyframes(self, name: str) -> list[Keyframe]:
+        return self.anchor(name).keyframes  # kept sorted by phase
+
+    def keyframe(self, name: str, idx: int) -> Keyframe:
+        return self.keyframes(name)[idx]
+
+    def keyframe_qpos(self, name: str, idx: int) -> np.ndarray:
+        k = self.keyframe(name, idx)
+        return self.robot.qpos_from_pose(k.pelvis, k.joints, base_x=0.0)  # treadmill frame
+
+    def foot_editability(self, name: str, idx: int, side: str) -> FootEditability:
+        a, k = self.anchor(name), self.keyframe(name, idx)
+        c = G.contact_state(a.timing, k.phase, side)
+        if not c.in_contact:
+            return FootEditability(True, "swing")
+        if c.local_phase < PHASE_RES / 2:
+            return FootEditability(True, "touchdown: sets where this foot lands")
+        return FootEditability(False, f"stance ({c.pivot}): placed by the foot lock")
+
+    def trajectory(self, name: str) -> Trajectory:
+        """Up-to-date trajectory (computed synchronously if stale)."""
+        with self.lock:
+            v = self.version[name]
+            cached = self._traj.get(name)
+            if cached and cached[0] == v:
+                return cached[1]
+            anchor = copy.deepcopy(self.anchor(name))
+        traj = anchor_trajectory(self.robot, anchor, ik=LimbIK(self.robot))
+        self.store_trajectory(name, v, traj)
+        return traj
+
+    def latest_trajectory(self, name: str) -> tuple[Trajectory | None, bool]:
+        """(most recent trajectory, is_current) without computing."""
+        with self.lock:
+            cached = self._traj.get(name)
+            if cached is None:
+                return None, False
+            return cached[1], cached[0] == self.version[name]
+
+    def snapshot(self, name: str) -> tuple[int, Anchor]:
+        with self.lock:
+            return self.version[name], copy.deepcopy(self.anchor(name))
+
+    def store_trajectory(self, name: str, version: int, traj: Trajectory) -> None:
+        with self.lock:
+            cached = self._traj.get(name)
+            if cached is None or version >= cached[0]:
+                self._traj[name] = (version, traj)
+
+    # -- transactions / undo -------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _edit(self, name: str | None):
+        """Apply an edit atomically: validate, or roll back and raise EditError."""
+        with self.lock:
+            before = copy.deepcopy(self.gait)
+            try:
+                yield
+                for a in self.gait.anchors:
+                    a.keyframes.sort(key=lambda k: k.phase)
+                    if name is None or a.name == name:
+                        self._propagate(a)
+                G.validate(self.gait)
+            except (GaitValidationError, EditError) as e:
+                self.gait = before
+                raise EditError(str(e)) from None
+            if not self._in_drag:
+                self._push_undo(before)
+            self.dirty = True
+            for a in self.gait.anchors if name is None else [self.anchor(name)]:
+                self.version[a.name] = self.version.get(a.name, 0) + 1
+
+    def _propagate(self, a: Anchor) -> None:
+        """Following keyframes take the previous keyframe's pose (stance feet re-planted)."""
+        kfs = a.keyframes
+        for i in range(1, len(kfs)):
+            k = kfs[i]
+            if not k.follows:
+                continue
+            k.pelvis, k.joints = kfs[i - 1].pelvis.copy(), kfs[i - 1].joints.copy()
+            if self.auto_plant:
+                q0 = self.robot.qpos_from_pose(k.pelvis, k.joints)
+                q, _ = self._plant(a.timing, k.phase, q0.copy(), q0,
+                                   self._contact_sides(a.timing, k.phase))
+                k.pelvis, k.joints = self.robot.pose_from_qpos(q)
+
+    def _push_undo(self, state: Gait) -> None:
+        self._undo.append(state)
+        del self._undo[:-UNDO_LIMIT]
+        self._redo.clear()
+
+    def begin_drag(self) -> None:
+        with self.lock:
+            if not self._in_drag:
+                self._push_undo(copy.deepcopy(self.gait))
+                self._in_drag = True
+
+    def end_drag(self) -> None:
+        with self.lock:
+            self._in_drag = False
+
+    @property
+    def can_undo(self) -> bool:
+        return bool(self._undo)
+
+    @property
+    def can_redo(self) -> bool:
+        return bool(self._redo)
+
+    def undo(self) -> bool:
+        return self._swap(self._undo, self._redo)
+
+    def redo(self) -> bool:
+        return self._swap(self._redo, self._undo)
+
+    def _swap(self, src: list[Gait], dst: list[Gait]) -> bool:
+        with self.lock:
+            if not src:
+                return False
+            dst.append(copy.deepcopy(self.gait))
+            self.gait = src.pop()
+            self.dirty = True
+            for a in self.gait.anchors:
+                self.version[a.name] = self.version.get(a.name, 0) + 1
+            return True
+
+    # -- keyframe edits ------------------------------------------------------------------------
+
+    def _check_new_phase(self, name: str, phase: float, ignore: int | None = None) -> float:
+        phase = round(float(phase), 3)  # PHASE_RES grid
+        if not (0.0 <= phase < G.STEP_SPAN):
+            raise EditError(f"phase must be in [0, 0.5) (the left step), got {phase:.3f}")
+        for i, k in enumerate(self.keyframes(name)):
+            if i != ignore and abs(k.phase - phase) < PHASE_RES / 2:
+                raise EditError(f"a keyframe already exists at φ = {phase:.3f}")
+        return phase
+
+    def add_keyframe(self, name: str, phase: float, label: str = INBETWEEN_LABEL) -> int:
+        """New keyframe at `phase`, posed from the current (foot-locked) loop. Returns index."""
+        traj = self.trajectory(name)
+        if label in KEY_POSES:
+            raise EditError(f"'{label}' is a key pose name; key poses are placed by the timing")
+        with self._edit(name):
+            phase = self._check_new_phase(name, phase)
+            qpos = traj.qpos_at(phase)
+            pelvis, joints = self.robot.pose_from_qpos(qpos, base_x=0.0)
+            k = Keyframe(phase=phase, pelvis=pelvis, joints=joints, label=label)
+            self.keyframes(name).append(k)
+        return self._index_of(name, k)
+
+    def delete_keyframe(self, name: str, idx: int) -> None:
+        with self._edit(name):
+            kfs = self.keyframes(name)
+            if is_key_pose(kfs[idx]):
+                raise EditError(f"the {kfs[idx].label} key pose can't be deleted "
+                                "(only in-betweens can)")
+            kfs.pop(idx)
+
+    def move_keyframe(self, name: str, idx: int, phase: float) -> int:
+        k = self.keyframe(name, idx)
+        with self._edit(name):
+            if is_key_pose(k):
+                raise EditError(f"the {k.label} key pose is placed by the timing; change the "
+                                "timing to move it")
+            k.phase = self._check_new_phase(name, phase, ignore=idx)
+        return self._index_of(name, k)
+
+    def set_label(self, name: str, idx: int, label: str) -> None:
+        label = label.strip()
+        with self._edit(name):
+            k = self.keyframe(name, idx)
+            if is_key_pose(k) or label in KEY_POSES:
+                raise EditError("key poses keep their names")
+            k.label = label
+
+    def _index_of(self, name: str, k: Keyframe) -> int:
+        return next(i for i, kk in enumerate(self.keyframes(name)) if kk is k)
+
+    # -- pose edits ----------------------------------------------------------------------------
+
+    def stance_sides(self, name: str, idx: int) -> list[str]:
+        """Feet in contact at this keyframe (their legs are set by pelvis + planted foot)."""
+        return self._contact_sides(self.anchor(name).timing, self.keyframe(name, idx).phase)
+
+    @staticmethod
+    def _contact_sides(timing: Timing, phase: float) -> list[str]:
+        return [s for s in SIDES if G.contact_state(timing, phase, s).in_contact]
+
+    def follows(self, name: str, idx: int) -> bool:
+        """True while this pose still copies the previous one (see the module docstring)."""
+        return self.keyframe(name, idx).follows
+
+    def _leg_side(self, joints) -> str | None:
+        return next((s for s in SIDES if joints[0] in LEG_JOINTS[s]), None)
+
+    def _hold_feet(self, timing: Timing, phase: float, q: np.ndarray, q_ref: np.ndarray,
+                   moved: str | None = None, fixed: tuple[str, ...] = ()
+                   ) -> tuple[np.ndarray, float]:
+        """Re-plant the stance feet where they were in q_ref. If `moved` is a planted leg whose
+        `fixed` joints were just set, that leg keeps them and the pelvis shifts instead."""
+        stance = self._contact_sides(timing, phase) if self.auto_plant else []
+        err = 0.0
+        for s in sorted(stance, key=lambda s: s != moved):  # the edited leg first
+            pivot, pos, quat = self._plant_target(timing, phase, s, q_ref)
+            if s == moved:
+                res = self.ik.solve_foot(q, s, pivot, pos, quat, iters=150, fixed=fixed,
+                                         move_pelvis=True)
+            else:
+                res = self.ik.solve_foot(q, s, pivot, pos, quat, iters=100)
+            q, err = res.qpos, max(err, res.pos_err, res.rot_err * 0.1)
+        return q, err
+
+    def _set_joints(self, name: str, idx: int, joints: tuple[str, ...], solve_q,
+                    q0: np.ndarray | None = None) -> np.ndarray:
+        """Shared by joint sliders and rings: `solve_q(t) -> (qpos, err)` sets the joints a
+        fraction t of the way; planted feet stay put (a planted leg moves the pelvis instead),
+        a swing foot can't be pushed into the floor. Reach-limited. Returns the new qpos."""
+        a, k = self.anchor(name), self.keyframe(name, idx)
+        q0 = self.keyframe_qpos(name, idx) if q0 is None else q0
+        side = self._leg_side(joints)
+        contact = self.stance_sides(name, idx)
+        moved = side if side in contact and self.auto_plant else None
+        swing = side if side and side not in contact else None  # in the air: mind the floor
+        lift0 = self._floor_lift(q0, swing) if swing else 0.0
+
+        def solve(t):
+            q, err = solve_q(t)
+            if moved is not None:  # else the pelvis doesn't move: planted feet are untouched
+                q, e2 = self._hold_feet(a.timing, k.phase, q, q0, moved, joints)
+                err = max(err, e2)
+            if swing:
+                err = max(err, self._floor_lift(q, swing) - lift0)
+            return q, err
+
+        q, t, err = self._reach(solve)
+        with self._edit(name):
+            self._apply_qpos(name, idx, q)
+        self.last_reach = Reach(t, err)
+        return q
+
+    def set_joint(self, name: str, idx: int, joint: str, value: float) -> float:
+        """Set one joint (clamped to the soft limits, reach-limited). Returns the applied value.
+        On a planted leg the foot stays put and the pelvis follows."""
+        j = JOINT_INDEX[joint]
+        adr = self.robot.qpos_adr[j]
+        lo, hi = self.robot.soft_range[j]
+        v = float(np.clip(value, lo, hi))
+        q0 = self.keyframe_qpos(name, idx)
+
+        def solve_q(t):
+            q = q0.copy()
+            q[adr] = (1 - t) * q0[adr] + t * v
+            return q, 0.0
+
+        return float(self._set_joints(name, idx, (joint,), solve_q, q0)[adr])
+
+    def _apply_qpos(self, name: str, idx: int, qpos: np.ndarray) -> None:
+        k = self.keyframe(name, idx)
+        k.pelvis, k.joints = self.robot.pose_from_qpos(qpos, base_x=0.0)
+        k.follows = False
+
+    def _foot_world(self, qpos: np.ndarray, side: str) -> tuple[np.ndarray, np.ndarray]:
+        d = self.robot.fk(qpos, self._data)
+        pos, _ = self.robot.site_pose(d, f"{side}_sole")
+        quat = np.empty(4)
+        mujoco.mju_mat2Quat(quat, d.xmat[self.robot.model.body(FOOT_BODY[side]).id])
+        return pos, quat
+
+    # -- planting and reachability -------------------------------------------------------------
+
+    def _plant_target(self, timing: Timing, phase: float, side: str, q_ref: np.ndarray,
+                      xy: np.ndarray | None = None, yaw: float | None = None):
+        """(pivot, pos, quat) putting `side` on the floor as contact_state says, keeping its
+        current floor position and heading (or the given ones)."""
+        c = G.contact_state(timing, phase, side)
+        d = self.robot.fk(q_ref, self._data)
+        p = self.robot.foot_pivot_world(d, side, c.pivot)
+        if xy is not None:
+            p[:2] = xy
+        if yaw is None:
+            yaw = rpy_from_quat(self._foot_world(q_ref, side)[1])[2]
+        p[2] = self.robot.foot[side].pivot_height(c.pivot)
+        return c.pivot, p, quat_from_rpy(0.0, c.sole_pitch, yaw)
+
+    def _plant(self, timing: Timing, phase: float, q: np.ndarray, q_ref: np.ndarray,
+               sides: list[str]) -> tuple[np.ndarray, float]:
+        """Re-solve the legs of `sides` so those feet sit on the floor where they were in q_ref."""
+        err = 0.0
+        for s in sides:
+            pivot, pos, quat = self._plant_target(timing, phase, s, q_ref)
+            res = self.ik.solve_foot(q, s, pivot, pos, quat, iters=100)
+            q, err = res.qpos, max(err, res.pos_err, res.rot_err * 0.1)
+        return q, err
+
+    @staticmethod
+    def _reach(solve, tol: float = REACH_TOL) -> tuple[np.ndarray, float, float]:
+        """Go as far toward a target as stays reachable.
+
+        `solve(t)` returns (qpos, error) for the edit taken a fraction t of the way from the
+        current pose (t = 0) to the requested one (t = 1). Returns (qpos, t_reached, error).
+        """
+        q1, e1 = solve(1.0)
+        if e1 <= tol:
+            return q1, 1.0, e1
+        best_q, best_e = solve(0.0)
+        lo, hi = 0.0, 1.0
+        for _ in range(10):
+            mid = 0.5 * (lo + hi)
+            q, e = solve(mid)
+            if e <= tol:
+                lo, best_q, best_e = mid, q, e
+            else:
+                hi = mid
+        return best_q, lo, best_e
+
+    def plant_feet(self, name: str, idx: int) -> float:
+        """Put every stance foot of this keyframe exactly on the floor (heel/flat/toe as timed)."""
+        a, k = self.anchor(name), self.keyframe(name, idx)
+        q0 = self.keyframe_qpos(name, idx)
+        q, err = self._plant(a.timing, k.phase, q0.copy(), q0, self.stance_sides(name, idx))
+        with self._edit(name):
+            self._apply_qpos(name, idx, q)
+        return err
+
+    # -- drags (all reach-limited) -------------------------------------------------------------
+
+    def drag_pelvis(self, name: str, idx: int, pos: np.ndarray, quat: np.ndarray) -> Reach:
+        """Move the pelvis. Stance feet stay planted, swing feet stay where they were. Stops at
+        the furthest reachable pose."""
+        a, k = self.anchor(name), self.keyframe(name, idx)
+        q0 = self.keyframe_qpos(name, idx)
+        stance = self.stance_sides(name, idx) if self.auto_plant else []
+        swing = {s: self._foot_world(q0, s) for s in SIDES if s not in stance}
+        quat = quat / np.linalg.norm(quat)
+
+        def solve(t):
+            q = q0.copy()
+            q[0:3] = (1 - t) * q0[0:3] + t * pos
+            q[3:7] = _slerp(q0[3:7], quat, t)
+            q, err = self._plant(a.timing, k.phase, q, q0, stance)
+            for s, (fp, fq) in swing.items():
+                res = self.ik.solve_foot(q, s, "sole", fp, fq, iters=100)
+                q, err = res.qpos, max(err, res.pos_err, res.rot_err * 0.1)
+            return q, err
+
+        q, t, err = self._reach(solve)
+        with self._edit(name):
+            self._apply_qpos(name, idx, q)
+        return Reach(t, err)
+
+    def set_pelvis_field(self, name: str, idx: int, field: str, value: float) -> Reach:
+        """Set one pelvis offset (dx, y, z in m; roll, pitch, yaw in rad), feet planted."""
+        pelvis = self.keyframe(name, idx).pelvis.copy()
+        pelvis[PELVIS_FIELDS.index(field)] = value
+        q = self.robot.qpos_from_pose(pelvis, self.keyframe(name, idx).joints)
+        return self.drag_pelvis(name, idx, q[0:3], q[3:7])
+
+    def drag_foot(self, name: str, idx: int, side: str, pos: np.ndarray,
+                  quat: np.ndarray) -> Reach:
+        """Move a foot by leg IK, only as far as is reachable. A touchdown foot slides on the
+        floor (height and pitch come from the timing); a swing foot can't go below the floor."""
+        ed = self.foot_editability(name, idx, side)
+        if not ed.editable:
+            raise EditError(f"{side} foot is locked here: {ed.reason}")
+        a, k = self.anchor(name), self.keyframe(name, idx)
+        q0 = self.keyframe_qpos(name, idx)
+        p0, quat0 = self._foot_world(q0, side)
+        touchdown = G.contact_state(a.timing, k.phase, side).in_contact
+
+        def solve(t):
+            tp = (1 - t) * p0 + t * pos
+            tq = _slerp(quat0, quat, t)
+            if touchdown:  # slide the contact pivot along the floor by the drag offset
+                base = self._plant_target(a.timing, k.phase, side, q0)[1]
+                pivot, tpos, tquat = self._plant_target(
+                    a.timing, k.phase, side, q0, xy=base[:2] + (tp - p0)[:2],
+                    yaw=rpy_from_quat(tq)[2])
+            else:
+                fp, _ = lift_above_floor(self.robot, side, FootPose(tp, rpy_from_quat(tq)))
+                pivot, tpos, tquat = "sole", fp.pos, tq
+            res = self.ik.solve_foot(q0, side, pivot, tpos, tquat, iters=100)
+            return res.qpos, max(res.pos_err, res.rot_err * 0.1)
+
+        q, t, err = self._reach(solve)
+        with self._edit(name):
+            self._apply_qpos(name, idx, q)
+        return Reach(t, err)
+
+    def drag_hand(self, name: str, idx: int, side: str, pos: np.ndarray) -> Reach:
+        q0 = self.keyframe_qpos(name, idx)
+        p0 = self.robot.site_pose(self.robot.fk(q0, self._data), HAND_SITE[side])[0]
+
+        def solve(t):
+            res = self.ik.solve_hand(q0, side, (1 - t) * p0 + t * pos, posture=q0, iters=100)
+            return res.qpos, res.pos_err
+
+        q, t, err = self._reach(solve)
+        with self._edit(name):
+            self._apply_qpos(name, idx, q)
+        return Reach(t, err)
+
+    def rotate_joints(self, name: str, idx: int, group: str, quat: np.ndarray,
+                      start: np.ndarray | None = None) -> Reach:
+        """Turn a joint group (hip, knee, ankle, waist, shoulder, elbow, wrist) so its body
+        takes `quat`, measured from the `start` pose (the pose when a ring drag began, so the
+        compensating pelvis shift of a planted leg doesn't feed back). Reach-limited."""
+        joints, body = JOINT_GROUPS[group]
+        q0 = self.keyframe_qpos(name, idx) if start is None else start
+        quat0 = self.group_pose(q0, group)[1]
+        quat = quat / np.linalg.norm(quat)
+
+        def solve_q(t):
+            res = self.ik.solve_orientation(q0, joints, body, _slerp(quat0, quat, t))
+            return res.qpos, res.rot_err * 0.1
+
+        self._set_joints(name, idx, joints, solve_q, q0)
+        return self.last_reach
+
+    def _floor_lift(self, q: np.ndarray, side: str) -> float:
+        pos, quat = self._foot_world(q, side)
+        return lift_above_floor(self.robot, side, FootPose(pos, rpy_from_quat(quat)))[1]
+
+    def group_pose(self, q: np.ndarray, group: str) -> tuple[np.ndarray, np.ndarray]:
+        """Gizmo pose for a joint group: (first joint's anchor, the group body's orientation)."""
+        joints, body = JOINT_GROUPS[group]
+        d = self.robot.fk(q, self._data)
+        m = self.robot.model
+        return d.xanchor[m.joint(joints[0]).id].copy(), d.xquat[m.body(body).id].copy()
+
+    # -- new stride, copy / paste --------------------------------------------------------------
+
+    def new_stride(self, name: str) -> None:
+        """Start this anchor over from standing: the four key poses only, Contact standing with
+        its feet planted, every later pose following the one before it until edited."""
+        with self._edit(name):
+            a = self.anchor(name)
+            pelvis, joints = self.robot.neutral_pelvis(), self.robot.neutral_joints()
+            a.keyframes = [Keyframe(ph, pelvis.copy(), joints.copy(), lbl, follows=i > 0)
+                           for i, (lbl, ph) in enumerate(key_pose_phases(a.timing).items())]
+            q0 = self.robot.qpos_from_pose(pelvis, joints)
+            q, _ = self._plant(a.timing, 0.0, q0.copy(), q0, self._contact_sides(a.timing, 0.0))
+            a.keyframes[0].pelvis, a.keyframes[0].joints = self.robot.pose_from_qpos(q)
+
+    def paste_pose(self, name: str, idx: int, pelvis: np.ndarray, joints: np.ndarray,
+                   pelvis_mask: np.ndarray | None = None,
+                   joint_mask: np.ndarray | None = None) -> Reach:
+        """Copy the masked pelvis fields / joints into this pose (all when no mask), with stance
+        feet re-planted. Goes as far toward the pasted pose as the legs can follow."""
+        k = self.keyframe(name, idx)
+        a = self.anchor(name)
+        pm = np.ones(6, bool) if pelvis_mask is None else np.asarray(pelvis_mask, bool)
+        jm = np.ones(len(k.joints), bool) if joint_mask is None else np.asarray(joint_mask, bool)
+        target = self.robot.qpos_from_pose(np.where(pm, pelvis, k.pelvis),
+                                           np.where(jm, joints, k.joints))
+        q0 = self.keyframe_qpos(name, idx)
+        lo, hi = self.robot.soft_range.T
+        adr = self.robot.qpos_adr
+        target[adr] = np.clip(target[adr], lo, hi)
+        stance = self.stance_sides(name, idx) if self.auto_plant else []
+
+        def solve(t):
+            q = (1 - t) * q0 + t * target
+            q[3:7] = _slerp(q0[3:7], target[3:7], t)
+            return self._plant(a.timing, k.phase, q, q0, stance)
+
+        q, t, err = self._reach(solve)
+        with self._edit(name):
+            self._apply_qpos(name, idx, q)
+        return Reach(t, err)
+
+    # -- revert to the default gait ------------------------------------------------------------
+
+    def _reference_anchor(self, name: str) -> Anchor:
+        """The default gait's anchor with this name, else the one closest in speed."""
+        if self._reference is None:
+            self._reference = G.load(DEFAULT_PATH)
+        ref = self._reference
+        try:
+            return ref.anchor(name)
+        except KeyError:
+            speed = self.anchor(name).speed
+            return min(ref.anchors, key=lambda a: abs(a.speed - speed))
+
+    def _reference_pose(self, name: str, k: Keyframe) -> tuple[np.ndarray, np.ndarray]:
+        ref = self._reference_anchor(name)
+        if is_key_pose(k):
+            rk = next(r for r in ref.keyframes if r.label == k.label)
+            return rk.pelvis.copy(), rk.joints.copy()
+        key = ("ref", ref.name)
+        if key not in self._ref_traj:
+            self._ref_traj[key] = anchor_trajectory(self.robot, ref, ik=self.ik)
+        return self.robot.pose_from_qpos(self._ref_traj[key].qpos_at(k.phase))
+
+    def _revert(self, name: str, idx: int) -> None:
+        a, k = self.anchor(name), self.keyframe(name, idx)
+        k.pelvis, k.joints = self._reference_pose(name, k)
+        k.follows = False
+        if self.auto_plant:  # the timing may differ from the default's: re-plant
+            q0 = self.keyframe_qpos(name, idx)
+            q, _ = self._plant(a.timing, k.phase, q0.copy(), q0, self.stance_sides(name, idx))
+            self._apply_qpos(name, idx, q)
+
+    def revert_pose(self, name: str, idx: int) -> None:
+        """Reset this pose to the default gait's (key pose by name, in-between from its loop)."""
+        with self._edit(name):
+            self._revert(name, idx)
+
+    def revert_all_poses(self, name: str) -> None:
+        with self._edit(name):
+            for i in range(len(self.keyframes(name))):
+                self._revert(name, i)
+
+    def revert_timing(self, name: str) -> None:
+        """Default timing, speed and cadence (poses kept; key poses move with the timing)."""
+        ref = self._reference_anchor(name)
+        with self._edit(name):
+            a = self.anchor(name)
+            a.timing = copy.deepcopy(ref.timing)
+            a.speed, a.cadence = ref.speed, ref.cadence
+            self._snap_key_poses(a)
+
+    # -- anchor parameters ---------------------------------------------------------------------
+
+    def set_timing(self, name: str, **fields: float) -> None:
+        with self._edit(name):
+            a = self.anchor(name)
+            a.timing = dataclasses.replace(a.timing, **fields)
+            G.validate_timing(a.timing, name)
+            self._snap_key_poses(a)
+
+    # Simple timing controls (stage 2 of the workflow: poses first, then timing).
+
+    def _replace_timing(self, name: str, t: Timing) -> None:
+        with self._edit(name):
+            a = self.anchor(name)
+            G.validate_timing(t, name)
+            a.timing = t
+            self._snap_key_poses(a)
+
+    def set_ground_time(self, name: str, liftoff: float) -> None:
+        """How long each foot stays down (fraction of the cycle); heel-off keeps its lead."""
+        t = self.anchor(name).timing
+        lo = round(float(liftoff), 3)
+        if t.flat_foot:
+            new = Timing.flat(lo)
+        else:
+            gap = t.liftoff - t.heel_off
+            new = dataclasses.replace(t, liftoff=lo, heel_off=round(max(t.foot_flat, lo - gap), 3))
+        self._replace_timing(name, new)
+
+    @staticmethod
+    def roll_amount(t: Timing) -> float:
+        """0 = flat-footed, 1 = strong heel strike and toe push-off."""
+        return float(min(1.0, max(t.heel_strike_angle / ROLL_MAX[0],
+                                  t.toe_off_angle / ROLL_MAX[1])))
+
+    def set_roll(self, name: str, amount: float) -> None:
+        t = self.anchor(name).timing
+        amount = float(np.clip(amount, 0.0, 1.0))
+        if amount < 0.01:
+            new = Timing.flat(t.liftoff)
+        else:
+            foot_flat = t.foot_flat if t.foot_flat > 0 else 0.06
+            heel_off = (t.heel_off if not t.flat_foot and t.heel_off < t.liftoff
+                        else round(max(foot_flat, t.liftoff - 0.18), 3))
+            new = Timing(t.liftoff, foot_flat, heel_off, round(ROLL_MAX[0] * amount, 4),
+                         round(ROLL_MAX[1] * amount, 4))
+        self._replace_timing(name, new)
+
+    def set_flat_foot(self, name: str, flat: bool, roll: Timing | None = None) -> None:
+        """Toggle flat-foot mode; `roll` gives the heel/toe settings to restore when turning off."""
+        with self._edit(name):
+            a = self.anchor(name)
+            t = a.timing
+            if flat:
+                a.timing = Timing.flat(t.liftoff)
+            else:
+                r = roll or Timing(liftoff=t.liftoff, foot_flat=0.06,
+                                   heel_off=min(t.liftoff - 0.15, 0.45),
+                                   heel_strike_angle=0.1, toe_off_angle=0.2)
+                a.timing = dataclasses.replace(r, liftoff=t.liftoff)
+            self._snap_key_poses(a)
+
+    def set_motion(self, name: str, speed: float | None = None,
+                   cadence: float | None = None) -> None:
+        with self._edit(name):
+            a = self.anchor(name)
+            if speed is not None:
+                a.speed = float(speed)
+            if cadence is not None:
+                a.cadence = float(cadence)
+
+    # -- hands / feet world poses for handles --------------------------------------------------
+
+    def handle_poses(self, name: str, idx: int) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        """Treadmill-frame poses for pelvis / feet (sole site) / hands (palm site)."""
+        q = self.keyframe_qpos(name, idx)
+        d = self.robot.fk(q, self._data)
+        out = {"pelvis": (q[0:3].copy(), q[3:7].copy())}
+        for s in SIDES:
+            out[f"{s}_foot"] = self._foot_world(q, s)
+            pos, quat = self.robot.site_pose(d, HAND_SITE[s])
+            out[f"{s}_hand"] = (pos, quat)
+        for g in JOINT_GROUPS:
+            out[f"joint:{g}"] = self.group_pose(q, g)
+        return out
+
+    # -- files ---------------------------------------------------------------------------------
+
+    def save(self, path: str | Path | None = None) -> Path:
+        with self.lock:
+            p = Path(path) if path else self.path
+            if p is None:
+                raise EditError("no file path to save to")
+            G.save(self.gait, p)
+            self.path, self.dirty = p, False
+            return p
+
+    def load(self, path: str | Path) -> None:
+        g = G.load(path)  # raises GaitValidationError on a bad file, gait untouched
+        with self.lock:
+            self.gait, self.path, self.dirty = g, Path(path), False
+            self._normalise()
+            self._undo.clear()
+            self._redo.clear()
+            self._traj.clear()
+            self.version = {a.name: self.version.get(a.name, 0) + 1 for a in g.anchors}

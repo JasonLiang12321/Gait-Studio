@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Environments (uv.lock is kept: it pins the exact mjlab / mujoco / torch versions)
+.venv/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Training outputs (Goal 6) and exported reference tables (Goal 4)
+logs/
+runs/
+wandb/
+outputs/
+*.npz
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+PLAN.md
