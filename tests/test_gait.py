@@ -45,7 +45,7 @@ def _broken(default_dict, mutate):
     lambda d: d["anchors"][0]["keyframes"][0]["joints"].pop("left_knee_joint"),
     lambda d: d["anchors"][0]["keyframes"][0]["joints"].update(bogus_joint=0.0),
     lambda d: d["anchors"][0].update(colour="red"),
-    lambda d: d["anchors"][1].update(speed=0.0),
+    lambda d: d["anchors"][2].update(speed=0.1),  # motions must be listed slowest first
     lambda d: d["anchors"][2]["timing"].update(liftoff=0.45),
     lambda d: d["anchors"][2]["timing"].update(foot_flat=0.5),
     lambda d: d["anchors"][2]["timing"].update(foot_flat=0.0),  # heel strike needs foot_flat

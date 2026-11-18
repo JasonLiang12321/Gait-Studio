@@ -120,7 +120,7 @@ def test_add_inbetween_after_selected_pose(app):
     assert [k.phase for k in app.anchor.keyframes] == [0.0, 0.1, 0.25, 0.3, 0.4]
     _press(app, app.gui_transport, "✕ Delete")
     assert [k.phase for k in app.anchor.keyframes] == [0.0, 0.1, 0.3, 0.4]
-    assert not app.gui_ib_phase.visible
+    assert app.gui_ib_phase.visible  # key poses can be moved too
 
 
 def test_add_inbetween_at_scrubbed_playhead(app):
@@ -233,8 +233,7 @@ def test_revert_button(app):
 def test_new_stride_button_and_follow_marker(app):
     app.set_anchor("walk")
     app.show(2)
-    for cb in app.gui_new._impl.update_cb:
-        cb(None)
+    _press(app, app.gui_start, "✚ Standing")
     assert app.index == 0 and [k.follows for k in app.anchor.keyframes] == [False, True, True,
                                                                             True]
     assert "dashed" in app.gui_timeline.content
@@ -326,7 +325,7 @@ def test_timing_stage_controls(app):
     assert app.anchor.timing.flat_foot
     app.gui_roll.value = 50
     assert np.isclose(app.anchor.timing.toe_off_angle, 0.175)
-    assert "Step length" in app.gui_timing_info.content
+    assert "step length" in app.gui_timing_info.content
     for cb in app.gui_timing_reset._impl.update_cb:
         cb(None)
     assert app.anchor.timing == G.load(DEFAULT_PATH).anchor("walk").timing
@@ -384,9 +383,12 @@ def test_only_the_active_parts_controls_show(app):
                                    "right_hip_yaw_joint"}
     assert not app.pelvis_gizmo.visible
     m = app.robot.model
-    for j in _visible_rings(app):  # locked onto the joint, lying across its axis
+    center = app.ring_center("right_hip")
+    for j in _visible_rings(app):  # one shared centre, each ring across its own joint axis
         jid = m.joint(j).id
-        np.testing.assert_allclose(app.rings[j].position, app.data.xanchor[jid], atol=1e-9)
+        np.testing.assert_allclose(app.rings[j].position, center, atol=1e-9)
+        a, p = app.data.xaxis[jid], app.data.xanchor[jid]  # ...which its axis passes near
+        assert np.linalg.norm((center - p) - ((center - p) @ a) * a) < 0.025
         rot = np.zeros(9)
         import mujoco
         mujoco.mju_quat2Mat(rot, np.asarray(app.rings[j].wxyz, float))
@@ -397,19 +399,35 @@ def test_only_the_active_parts_controls_show(app):
     assert not app.pelvis_gizmo.visible and not _visible_rings(app)
 
 
-def _ring_gesture(app, joint, angles, eye=1.0):
-    """Drag a ring as the browser would: camera on the joint axis, pointer swept on the ring."""
-    jid = app.robot.model.joint(joint).id
-    c, n = app.data.xanchor[jid].copy(), app.data.xaxis[jid].copy()
-    u = np.cross(n, [0.0, 0.0, 1.0] if abs(n[2]) < 0.9 else [1.0, 0.0, 0.0])
-    u /= np.linalg.norm(u)
-    w = np.cross(n, u)
-    cam = c + eye * n
-    pts = [c + 0.1 * (np.cos(a) * u + np.sin(a) * w) for a in angles]
-    app.ring_drag(joint, "start", cam, pts[0])
-    for p in pts[1:]:
-        app.ring_drag(joint, "update", cam, p)
-    app.ring_drag(joint, "end", cam, pts[-1])
+def _camera(target, view, dist=1.5, aspect=1.6, fov=0.9):
+    """A ViewCam `dist` from `target`, looking along `view` (OpenCV: +z forward, +y down)."""
+    import mujoco
+    from gait_studio.app import ViewCam
+    z = np.asarray(view, float) / np.linalg.norm(view)
+    up = np.array([0.0, 0.0, 1.0]) if abs(z[2]) < 0.95 else np.array([1.0, 0.0, 0.0])
+    y = -(up - (up @ z) * z)
+    y /= np.linalg.norm(y)
+    rot = np.stack([np.cross(y, z), y, z], axis=1)
+    q = np.zeros(4)
+    mujoco.mju_mat2Quat(q, rot.ravel())
+    return ViewCam.make(np.asarray(target) - dist * z, q, fov, aspect)
+
+
+def _ring_gesture(app, joint, angles, view=None, dist=1.5, end="up", grab=0.7):
+    """Drag a ring as the page does: pointer down on the ring (at ring angle `grab`), then
+    moves to where the ring points at grab + each of `angles` appear on screen -- i.e. the
+    pointer circles the ring like a dial. `view`: camera look direction (default: looking
+    down the joint axis at the ring's face)."""
+    c, n, *_ = app.ring_frame(joint)
+    cam = _camera(c, -n if view is None else view, dist)
+    uv = lambda a: cam.project(app.ring_points(joint, [grab + a]))[0][0]  # noqa: E731
+    pts = [uv(a) for a in angles]  # the ring as it was when grabbed
+    app.ring_pointer("down", joint, uv(0.0), cam)
+    for p in pts:
+        app.ring_pointer("move", joint, p, cam)
+    if end:
+        app.ring_pointer(end, joint, pts[-1], cam)
+    return cam
 
 
 def test_ring_drag_turns_one_joint(app):
@@ -418,7 +436,7 @@ def test_ring_drag_turns_one_joint(app):
     app.select("right_knee")
     knee = JOINT_INDEX["right_knee_joint"]
     before = app.anchor.keyframes[2].joints.copy()
-    _ring_gesture(app, "right_knee_joint", [0.3, 0.4, 0.5])  # sweep +0.2 rad about the axis
+    _ring_gesture(app, "right_knee_joint", [0.1, 0.15, 0.2])  # turn +0.2 rad about the axis
     after = app.anchor.keyframes[2].joints
     assert np.isclose(after[knee], before[knee] + 0.2, atol=1e-6)
     others = np.arange(len(after)) != knee
@@ -427,13 +445,164 @@ def test_ring_drag_turns_one_joint(app):
     np.testing.assert_allclose(app.anchor.keyframes[2].joints, before)
 
 
-def test_ring_drag_past_a_full_turn_unwraps_and_stops_at_limit(app):
+def test_ring_centre_stays_put_while_its_joints_turn(app):
+    app.set_anchor("walk")
+    app.show(2)  # Passing: right leg in the air
+    app.select("right_hip")
+    c0 = app.ring_center("right_hip").copy()
+    _ring_gesture(app, "right_hip_pitch_joint", [0.2, 0.4])
+    _ring_gesture(app, "right_hip_roll_joint", [-0.2])
+    np.testing.assert_allclose(app.ring_center("right_hip"), c0, atol=1e-9)
+    np.testing.assert_allclose(app.rings["right_hip_yaw_joint"].position, c0, atol=1e-9)
+
+
+def test_ring_drag_stops_at_limit(app):
     app.set_anchor("walk")
     app.show(2)
     app.select("right_knee")
     knee = JOINT_INDEX["right_knee_joint"]
-    _ring_gesture(app, "right_knee_joint", np.linspace(0.0, 4.0, 30))
+    _ring_gesture(app, "right_knee_joint", np.linspace(0.0, 6.0, 30))
     assert np.isclose(app.anchor.keyframes[2].joints[knee], app.robot.soft_range[knee, 1])
+
+
+@pytest.mark.parametrize("view", [(0.0, -1.0, 0.0), (0.0, 1.0, 0.0), (1.0, 0.6, -0.5),
+                                  (-0.7, -0.5, -0.3), (0.3, 1.0, 0.8)])
+def test_ring_dial_follows_the_pointer_from_any_view(app, view):
+    """Circling the pointer to where the ring point at +0.5 rad appears turns the joint by
+    exactly +0.5 rad, from the front, from behind and from slanted views: what you see the
+    ring do is what the joint does."""
+    app.set_anchor("walk")
+    app.show(2)
+    app.select("right_hip")
+    j = JOINT_INDEX["right_hip_pitch_joint"]
+    before = app.anchor.keyframes[2].joints[j]
+    _ring_gesture(app, "right_hip_pitch_joint", [0.1, 0.25, 0.4, 0.5], view=view)
+    assert np.isclose(app.anchor.keyframes[2].joints[j], before + 0.5, atol=2e-3)
+
+
+def test_ring_dial_unwraps_and_stops_at_limit(app):
+    """Circling more than once keeps turning; the joint stops at its limit and the dial's
+    marker stops there too."""
+    app.set_anchor("walk")
+    app.show(2)
+    app.select("right_knee")
+    knee = JOINT_INDEX["right_knee_joint"]
+    _ring_gesture(app, "right_knee_joint", np.linspace(0.0, 7.0, 60), end=None)
+    hi = app.robot.soft_range[knee, 1]
+    assert np.isclose(app.anchor.keyframes[2].joints[knee], hi)
+    assert app.dial.visible and app.dial_dot.visible and app.dial_label.text.startswith("+")
+    assert "limit reached" in app.gui_msg.content
+    app.ring_pointer("up", "right_knee_joint", np.zeros(2), app._ring["cam"])
+    assert not app.dial.visible and app._ring is None
+
+
+def test_ring_edge_on_is_pulled_across(app):
+    """Seen edge-on a ring is a line with no "around": pulling across it turns the joint, in
+    the direction the grabbed edge rolls, one on-screen ring radius per radian."""
+    app.set_anchor("walk")
+    app.show(2)
+    app.select("right_hip")
+    joint = "right_hip_pitch_joint"
+    j = JOINT_INDEX[joint]
+    c, n, *_ = app.ring_frame(joint)
+    view = np.cross(n, [0.0, 0.0, 1.0])  # perpendicular to the axis: edge-on
+    cam = _camera(c, view)
+    near = c - 0.1 * view / np.linalg.norm(view)
+    g = app.ring_points(joint, np.linspace(0, 2 * np.pi, 720, endpoint=False))
+    grab = g[np.argmin(np.linalg.norm(g - near, axis=1))]  # the edge facing the camera
+    t = np.cross(n, grab - c)
+    p0 = cam.project(grab)[0][0]
+    roll = cam.project(grab + 0.01 * t / np.linalg.norm(t))[0][0] - p0
+    roll /= np.linalg.norm(cam.iso(roll))
+    before = app.anchor.keyframes[2].joints[j]
+    app.ring_pointer("down", joint, p0, cam)
+    assert app._ring["edge_on"]
+    rad_scr = app._ring["rad_scr"]
+    app.ring_pointer("move", joint, p0 + roll * 0.3 * rad_scr, cam)
+    app.ring_pointer("up", joint, p0 + roll * 0.3 * rad_scr, cam)
+    assert np.isclose(app.anchor.keyframes[2].joints[j], before + 0.3, atol=1e-3)
+
+
+def test_ring_escape_cancels_the_drag(app):
+    app.set_anchor("walk")
+    app.show(2)
+    app.select("right_knee")
+    before = G.dumps(app.gait)
+    cam = _ring_gesture(app, "right_knee_joint", [0.2, 0.4], end="cancel")
+    assert G.dumps(app.gait) == before and app._ring is None
+
+
+def test_only_the_selected_parts_rings_can_be_grabbed(app):
+    app.set_anchor("walk")
+    app.show(2)
+    app.select("right_knee")
+    before = G.dumps(app.gait)
+    _ring_gesture(app, "left_knee_joint", [0.2, 0.4])
+    assert G.dumps(app.gait) == before
+
+
+def test_ring_outlines_and_messages_from_the_page(app):
+    """The page grabs rings by the outlines the server publishes for its camera, and sends
+    pointer events as "gs-io <seq> <kind> <joint> <u> <v>"; stale or garbled ones are ignored."""
+    app.set_anchor("walk")
+    app.show(2)
+    app.select("right_knee")
+    joint = "right_knee_joint"
+    c, n, *_ = app.ring_frame(joint)
+    cam = _camera(c, -n)
+    outlines = app.ring_outlines(cam)
+    assert [o["j"] for o in outlines] == [joint] and len(outlines[0]["p"]) == 130
+    app.push_ring_outlines(cam)
+    assert 'id="gs-rings"' in app.gui_rings.content and joint in app.gui_rings.content
+    k = JOINT_INDEX[joint]
+    before = app.anchor.keyframes[2].joints[k]
+    uv = lambda a: cam.project(app.ring_points(joint, [a]))[0][0]  # noqa: E731
+    seq = app._ring_seq
+    for i, (kind, a) in enumerate([("down", 0.0), ("move", 0.15), ("move", 0.3), ("up", 0.3)]):
+        u, v = uv(a)
+        app.ring_message(f"gs-io {seq + i + 1} {kind} {joint} {u:.5f} {v:.5f}", cam)
+    assert np.isclose(app.anchor.keyframes[2].joints[k], before + 0.3, atol=2e-3)
+    app.ring_message("gs-io 1 down nonsense 0.5 0.5", cam)
+    app.ring_message("garbage", cam)
+    assert app._ring is None
+
+
+def test_ring_js_takes_the_gesture_from_viser():
+    """The page script grabs pointer-down on a ring before viser sees it (no orbit, no drag
+    arrow) and reports through the hidden box."""
+    from gait_studio.app import _RINGS_JS
+    assert "stopImmediatePropagation" in _RINGS_JS
+    assert "addEventListener('pointerdown'" in _RINGS_JS and ", true)" in _RINGS_JS
+    assert "gs-io" in _RINGS_JS and "gs-rings" in _RINGS_JS and "Escape" in _RINGS_JS
+
+
+def test_planted_ring_drag_back_returns_exactly(app):
+    """Every update is solved from the drag-start pose: wandering out and back on a planted
+    leg (pelvis follows, the rest of the leg compensates) leaves the pose as it was."""
+    app.set_anchor("walk")
+    app.show(0)  # Contact: right foot planted
+    app.select("right_hip")
+    before = G.dumps(app.gait)
+    q_before = app.editor.keyframe_qpos("walk", 0)
+    _ring_gesture(app, "right_hip_pitch_joint", [0.1, 0.25, 0.4, 0.2, 0.05, 0.0])
+    np.testing.assert_allclose(app.editor.keyframe_qpos("walk", 0), q_before, atol=1e-6)
+
+
+def test_planted_ring_drag_stays_near_start_posture(app):
+    """A large turn of a planted hip moves only what it must: no other leg joint swings to an
+    extreme to keep the foot down."""
+    app.set_anchor("walk")
+    app.show(0)
+    app.select("right_hip")
+    q0 = app.editor.keyframe_qpos("walk", 0)
+    _ring_gesture(app, "right_hip_pitch_joint", np.linspace(0.0, -0.4, 20))
+    q1 = app.editor.keyframe_qpos("walk", 0)
+    adr = app.robot.qpos_adr
+    from gait_studio.g1 import LEG_JOINTS
+    for side in ("left", "right"):
+        for name in LEG_JOINTS[side]:
+            k = adr[JOINT_INDEX[name]]
+            assert abs(q1[k] - q0[k]) < 0.8, name
 
 
 def test_pelvis_gizmo_drag_is_one_undo_step(app):
@@ -550,3 +719,193 @@ def test_copy_only_the_selected_parts(app):
     rest = np.ones(len(after), bool)
     rest[picked] = False
     np.testing.assert_allclose(after[rest], before[rest], atol=1e-6)
+
+
+# -- one motion, every speed generated from it -------------------------------------------------
+
+
+def test_opens_on_the_walking_motion(app):
+    """A file may hold several motions; the walking one is edited, the rest are generated."""
+    assert app.anchor_name == "walk" and app.editable
+    assert "Your motion walks at **0.71 m/s**" in app.gui_motion.content or \
+        "Your motion walks at **0.70 m/s**" in app.gui_motion.content
+    top, why = app.editor.top_speed("walk", 10.0)
+    assert app.gui_watch.max == top and 0.8 < top < 1.3 and why in ("joints", "reach")
+    assert f"Speeds from 0 to **{top:.2f} m/s**" in app.gui_motion.content
+
+
+def test_watch_a_generated_speed(app):
+    app.show(1)
+    app.watch(0.3)
+    assert app.view_speed == 0.3 and app.playing and not app.editable
+    tr = app.traj
+    assert tr.speed == 0.3 and tr.cadence < app.anchor.cadence  # slower: fewer steps too
+    assert abs(tr.diagnostics.step_speed - 0.3) < 0.01  # the feet move back at 0.3 m/s
+    assert "Watching 0.30 m/s" in app.gui_pose.content
+    assert app.gui_watch.value == 0.3
+    phase = app.phase
+    app.tick(0.1)
+    assert np.isclose((app.phase - phase) % 1.0, tr.cadence * 0.1)
+    app.show(0)  # back to editing
+    assert app.view_speed is None and app.editable
+    app.watch(round(app.anchor.speed, 2))  # its own speed: the motion itself
+    assert app.view_speed is None
+
+
+def test_standing_poses_stand_still(app):
+    """Standing poses walk at 0 m/s: playing stands still and nothing slides; the panel says
+    the motion steps in place and other speeds can't be generated yet."""
+    app.edit_timing(lambda: app.editor.set_roll("walk", 0.0))  # flat feet: no heel-toe roll
+    _press(app, app.gui_start, "✚ Standing")
+    app.solve_now()  # (the background solver isn't running in tests)
+    assert app.anchor.speed < 0.005 and "steps in place" in app.gui_motion.content
+    assert app.gui_watch.disabled
+    app.set_playing(True)
+    joints = []
+    for _ in range(30):
+        app.tick(1 / 30)
+        joints.append(app.data.qpos[7:].copy())
+    assert np.ptp(np.array(joints)[:, :12], axis=0).max() < 1e-6
+    assert app.travel < 0.005 and "slide" not in app.gui_warn.content
+
+
+def test_start_over_from_the_default_walk(app):
+    before = G.dumps(app.gait)
+    _press(app, app.gui_start, "✚ Standing")
+    _press(app, app.gui_start, "↺ Default walk")
+    assert G.dumps(app.gait) == before
+    _press(app, app.gui_ops, "↶ Undo")
+    assert app.anchor.keyframes[0].follows is False and app.anchor.speed < 0.01
+
+
+def test_faster_steps_walk_faster(app):
+    v = app.anchor.speed
+    app.edit_timing(lambda: app.editor.set_motion("walk", cadence=1.2), key="steps")
+    assert np.isclose(app.anchor.speed, v * 1.2 / 0.95, atol=3e-3)
+    assert f"Walks at **{app.anchor.speed:.2f} m/s**" in app.gui_timing_info.content
+
+
+def test_slide_shows_when_too_fast(app):
+    """Far above its speed the legs can't reach the longer steps: the feet slide, the floor
+    stripes show it and the panel says so."""
+    app.watch(1.13)
+    stripes = []
+    for _ in range(10):
+        app.tick(1 / 30)
+        stripes.append(app.stripes.position[0])
+    assert len(set(np.round(stripes, 4))) > 5
+    assert "slide" in app.gui_warn.content
+
+
+def test_selecting_a_planted_leg_says_so(app):
+    app.select_pose("Passing")  # left foot planted, right foot in the air
+    app.select("left_hip")
+    assert "This leg is planted" in app.gui_sel.content and "The right leg is the one in the air" \
+        in app.gui_sel.content
+    app.select("right_knee")
+    assert "planted" not in app.gui_sel.content
+
+
+def test_high_knees_in_two_edits(app):
+    """The authoring check: Passing, thigh to -90°, knee to 100° -> high knees that keep
+    their knee lift at every generated speed, and nothing slides."""
+    app.select_pose("Passing")
+    for group, deg in (("right_hip", -90.0), ("right_knee", 100.0)):
+        app.select(group)
+        app.set_value(0, deg)
+        app._close_group()
+    app.solve_now()
+    import mujoco
+    m = app.robot.model
+
+    def knee_peak(tr):
+        z = []
+        for i in range(0, tr.num_samples, 2):
+            app.data.qpos[:] = tr.qpos(i)
+            mujoco.mj_kinematics(m, app.data)
+            z.append(app.data.xpos[m.body("right_knee_link").id][2])
+        return max(z)
+
+    own = app.traj
+    assert own.diagnostics.warnings() == [] and knee_peak(own) > 0.6
+    for v in (0.0, 0.3, 1.0):
+        tr = app.editor.motion_at_speed(app.anchor_name, v, stand_still=False)
+        assert abs(knee_peak(tr) - knee_peak(own)) < 0.03, v  # the style is kept
+        assert tr.diagnostics.warnings() == [] and abs(tr.diagnostics.step_speed - v) < 0.01
+
+
+def test_stands_still_at_zero_by_default(app):
+    app.watch(0.0)
+    tr = app.traj
+    assert np.ptp(tr.joint_pos, axis=0).max() < 1e-9 and tr.diagnostics.warnings() == []
+    app.gui_stand.value = False  # step in place instead
+    app.watch(0.0)
+    assert np.ptp(app.traj.joint_pos[:, :12], axis=0).max() > 0.3
+
+
+def test_drag_a_key_pose_in_the_phase_bar(app):
+    """The page sends "kfmove <index> <phase>" when a marker is dropped, "kfpick" on click."""
+    from gait_studio.app import _TIMELINE_JS
+    assert "data-kf" in _TIMELINE_JS and "kfmove" in _TIMELINE_JS
+    assert app.gui_timeline.content.count("data-kf='2'") >= 2  # Passing: marker + handle
+    assert "data-kf='6'" not in app.gui_timeline.content  # mirrored poses aren't draggable
+    cam = None
+    app.ring_message("gs-io 1000001 kfpick 2 0 0", cam)
+    assert app.view == "keyframe" and app.index == 2
+    app.ring_message("gs-io 1000002 kfmove 2 0.2712 0", cam)
+    k = app.anchor.keyframes[app.index]
+    assert k.label == "passing" and k.phase == 0.271 and app.editable
+    assert app.gui_ib_phase.value == 0.271
+    app.ring_message("gs-io 1000003 kfmove 2 0.48 0", cam)  # past Up: refused, stays
+    assert app.anchor.keyframes[2].phase == 0.271 and "in order" in app.gui_msg.content
+
+
+def test_make_feasible_button(app):
+    app.select_pose("Passing")
+    app.select("right_knee")
+    app.set_value(0, 130.0)
+    app._close_group()
+    app.gui_max_vel.value = 10.0
+    for cb in app.gui_feasible._impl.update_cb:
+        cb(None)
+    assert "⚙ Moved" in app.gui_msg.content or "⚙ Poses kept" in app.gui_msg.content
+    assert "limit 10" in app.gui_msg.content and app.anchor.cadence < 0.95
+    app.solve_now()
+    assert np.abs(app.traj.joint_vel).max() <= 10.0 + 1e-6
+
+
+def test_swing_and_smooth_sliders(app):
+    app.select("left_shoulder")
+    app.select("right_shoulder", add=True)
+    sh = JOINT_INDEX["left_shoulder_pitch_joint"]
+    before = [k.joints[sh] for k in app.anchor.keyframes]
+    app.gui_swing.value = 200  # (fires the slider callback, like a drag)
+    app.gui_swing.value = 250
+    after = [k.joints[sh] for k in app.anchor.keyframes]
+    assert np.ptp(after) > 2.0 * np.ptp(before)
+    assert "Swing size 250% on left shoulder, right shoulder" in app.gui_msg.content
+    app._close_group()  # the drag ends: one undo step, slider back to neutral
+    assert app.gui_swing.value == 100
+    _press(app, app.gui_ops, "↶ Undo")
+    np.testing.assert_allclose([k.joints[sh] for k in app.anchor.keyframes], before)
+
+
+def test_harsh_strip_and_warning(app):
+    """Jerky arms (big poses at Passing and Up only) light up red in the phase bar, with a
+    warning naming the joint and the poses around it; Smooth clears it."""
+    for label, l, r in (("Passing", -0.6, 0.9), ("Up", -1.6, 1.2)):
+        app.select_pose(label)
+        for side, v in (("left", l), ("right", r)):
+            app.select(f"{side}_shoulder")
+            app.set_value(0, np.degrees(v))
+            app._close_group()
+    app.solve_now()
+    assert "#dc2828" in app.gui_timeline.content and "shoulder pitch" in app.gui_timeline.content
+    assert "(red in the phase bar): left shoulder pitch" in app.gui_warn.content
+    assert "between Up and Contact" in app.gui_warn.content
+    worst = max(sp[2] for sp in app._harsh_spans)
+    app.select(None)
+    app.gui_smooth.value = 100
+    app._close_group()
+    app.solve_now()
+    assert max((sp[2] for sp in app._harsh_spans), default=0.0) < 0.6 * worst

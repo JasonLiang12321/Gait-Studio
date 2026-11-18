@@ -151,13 +151,21 @@ def make_anchor(robot: Robot, p: StyleParams, ik: LimbIK | None = None) -> Ancho
     for label, phase in key_pose_phases(p.timing).items():
         pelvis, joints = solve_pose(robot, p, phase, planner, ik, f"/{label}")
         kfs.append(Keyframe(phase=phase, pelvis=pelvis, joints=joints, label=label))
-    return Anchor(p.name, p.speed, p.cadence, p.timing, kfs)
+    a = Anchor(p.name, p.speed, p.cadence, p.timing, kfs)
+    # The stored speed is the one the poses walk at (as the editor matches it), which the
+    # style's nominal speed only approximates (splines between the key poses).
+    from gait_studio.engine import matched_speed  # engine imports nothing from here
+    a.speed = round(matched_speed(robot, a), 3)
+    return a
 
 
 def default_gait(robot: Robot | None = None) -> Gait:
     robot = robot or Robot.load()
     ik = LimbIK(robot)
-    return Gait(anchors=[make_anchor(robot, p, ik) for p in DEFAULT_STYLES])
+    g = Gait(anchors=[make_anchor(robot, p, ik) for p in DEFAULT_STYLES])
+    for i, a in enumerate(g.anchors):
+        a.created = i
+    return g
 
 
 def main() -> None:

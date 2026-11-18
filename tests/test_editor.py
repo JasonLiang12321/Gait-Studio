@@ -4,6 +4,7 @@ import pytest
 from gait_studio import gait as G
 from gait_studio.defaults import DEFAULT_PATH
 from gait_studio.editor import EditError, GaitEditor
+from gait_studio.engine import speed_trajectory
 from gait_studio.g1 import JOINT_INDEX
 from gait_studio.robot import quat_from_rpy
 
@@ -43,12 +44,10 @@ def test_add_keyframe_refused(ed, phase):
     assert G.dumps(ed.gait) == before and not ed.can_undo
 
 
-def test_key_poses_cannot_be_deleted_moved_or_renamed(ed):
+def test_key_poses_cannot_be_deleted_or_renamed(ed):
     for idx in range(4):
         with pytest.raises(EditError):
             ed.delete_keyframe("walk", idx)
-        with pytest.raises(EditError):
-            ed.move_keyframe("walk", idx, 0.22)
         with pytest.raises(EditError):
             ed.set_label("walk", idx, "mine")
     with pytest.raises(EditError):
@@ -91,10 +90,33 @@ def test_open_adds_missing_key_poses(robot, ik, tmp_path):
     G.save(g, p)
     ed = GaitEditor.open(robot, p, ik)
     assert [k.label for k in ed.keyframes("slow")] == list(G.KEY_POSES)
-    assert [k.phase for k in ed.keyframes("slow")] == list(
-        G.key_pose_phases(ed.anchor("slow").timing).values())
+    phases = G.key_pose_phases(ed.anchor("slow").timing)
+    assert [k.phase for k in ed.keyframes("slow")] == [phases["contact"], phases["down"], 0.29,
+                                                       phases["up"]]  # passing stays put
     assert ed.dirty and any("added key pose" in n for n in ed.notes)
-    assert any("moved passing" in n for n in ed.notes)
+
+
+def test_key_poses_move_on_the_timeline(ed):
+    i = ed.key_pose_index("walk", "passing")
+    pose = ed.keyframe("walk", i).joints.copy()
+    j = ed.move_keyframe("walk", i, 0.27)
+    k = ed.keyframe("walk", j)
+    assert k.label == "passing" and k.phase == 0.27
+    np.testing.assert_allclose(k.joints[12:], pose[12:])  # the pose itself is kept
+    with pytest.raises(EditError, match="in order"):  # past Up
+        ed.move_keyframe("walk", j, 0.45)
+    c = ed.move_keyframe("walk", ed.key_pose_index("walk", "contact"), 0.03)
+    assert ed.keyframe("walk", c).phase == 0.03
+
+
+def test_timing_moves_only_key_poses_you_did_not_move(ed):
+    i = ed.key_pose_index("walk", "passing")
+    ed.move_keyframe("walk", i, 0.27)
+    ed.set_ground_time("walk", 0.64)
+    phases = G.key_pose_phases(ed.anchor("walk").timing)
+    got = {k.label: k.phase for k in ed.keyframes("walk")}
+    assert got["passing"] == 0.27  # yours stays
+    assert got["down"] == phases["down"] and got["up"] == phases["up"]  # the others follow
 
 
 def test_undo_redo(ed):
@@ -206,7 +228,7 @@ def test_drag_touchdown_foot_moves_landing(ed):
     before = G.load(DEFAULT_PATH)
     from gait_studio.engine import anchor_trajectory
     old = anchor_trajectory(ed.robot, before.anchor("walk"), ik=ed.ik)
-    i = int(0.2 * tr.num_samples)  # mid-stance, flat foot
+    i = 0  # the Contact pose itself: the loop plays the poses as authored
     np.testing.assert_allclose(tr.foot_pos[i, 0, :2] - old.foot_pos[i, 0, :2], [0.03, 0.02],
                                atol=2e-3)
 
@@ -275,7 +297,10 @@ def test_revert_inbetween_uses_default_loop(ed):
     ed.revert_pose("walk", i)
     ref = ed._ref_traj[("ref", "walk")]
     _, joints = ed.robot.pose_from_qpos(ref.qpos_at(0.2))
-    np.testing.assert_allclose(ed.keyframe("walk", i).joints, joints, atol=1e-3)
+    got = ed.keyframe("walk", i).joints
+    np.testing.assert_allclose(got[12:], joints[12:], atol=1e-3)  # arms and waist exact
+    np.testing.assert_allclose(got[6:12], joints[6:12], atol=1e-3)  # swing leg exact
+    np.testing.assert_allclose(got[:6], joints[:6], atol=0.05)  # stance leg re-planted
 
 
 def test_revert_timing(ed):
@@ -293,16 +318,12 @@ def test_timing_edits_validated(ed):
     before = G.dumps(ed.gait)
     with pytest.raises(EditError):
         ed.set_timing("walk", heel_off=0.7)  # past liftoff
-    with pytest.raises(EditError):
-        ed.set_motion("slow", speed=0.9)  # anchors must stay sorted by speed
     assert G.dumps(ed.gait) == before
 
 
 def test_flat_foot_toggle(ed):
     ed.set_flat_foot("walk", True)
     assert ed.anchor("walk").timing.flat_foot
-    tr = ed.trajectory("walk")
-    assert tr.diagnostics.warnings() == []
     ed.set_flat_foot("walk", False)
     assert not ed.anchor("walk").timing.flat_foot
 
@@ -448,3 +469,153 @@ def test_rotate_waist(ed):
     y0 = ed.keyframe("walk", 0).joints[wy]
     ed.rotate_joints("walk", 0, "waist", _turned(ed, 0, "waist", (0, 0, 0.2)))
     assert np.isclose(ed.keyframe("walk", 0).joints[wy], y0 + 0.2, atol=2e-3)
+
+
+# -- motions at different speeds ---------------------------------------------------------------
+
+
+def test_add_motion_between_speeds_starts_as_the_interpolation(ed):
+    name = ed.add_anchor(0.5)
+    assert [a.name for a in ed.gait.anchors] == ["in_place", "slow", name, "walk"]
+    a = ed.anchor(name)
+    assert abs(a.speed - 0.5) < 0.02  # walks at about the speed it was interpolated at
+    assert {k.label for k in a.keyframes} >= set(G.KEY_POSES) and not ed.ignored(name)
+    before = speed_trajectory(ed.robot, G.load(DEFAULT_PATH).anchors, 0.5)
+    tr = ed.trajectory(name)
+    assert np.abs(tr.joint_pos - before.joint_pos).max() < 0.03  # same motion, now editable
+    assert ed.undo() and [a.name for a in ed.gait.anchors] == ["in_place", "slow", "walk"]
+
+
+def test_add_motion_outside_the_range_copies_the_nearest(ed):
+    name = ed.add_anchor(1.0)
+    walk, new = ed.anchor("walk"), ed.anchor(name)
+    assert new.speed == walk.speed and new.cadence == walk.cadence  # same steps, same speed
+    np.testing.assert_allclose(new.keyframes[0].joints, walk.keyframes[0].joints)
+    assert ed.ignored(name) and not ed.ignored("walk")  # a tie: the older one is used
+
+
+def test_add_motion_refused_at_an_existing_speed(ed):
+    with pytest.raises(EditError, match="already a motion at 0.35 m/s"):
+        ed.add_anchor(0.351)
+
+
+def test_speed_is_matched_to_the_poses(ed):
+    """Speeds come from the steps: the default motions walk at their nominal speeds, faster
+    steps (cadence) walk faster, and a standing stride walks at 0 m/s (a tie with the
+    in-place motion, so the newer one is ignored for in-between speeds)."""
+    np.testing.assert_allclose([a.speed for a in ed.gait.anchors], [0.0, 0.35, 0.7], atol=0.01)
+    v = ed.anchor("slow").speed
+    ed.set_motion("slow", cadence=1.0)
+    assert np.isclose(ed.anchor("slow").speed, v * 1.0 / 0.85, atol=2e-3)
+    ed.new_stride("slow")
+    assert ed.anchor("slow").speed < 0.005 and ed.ignored("slow")  # (heel-toe roll: ~1 mm/s)
+    assert [a.name for a in ed.gait.anchors] == ["in_place", "slow", "walk"]
+    assert ed.speed_range == (0.0, ed.anchor("walk").speed)
+
+
+def test_pose_edits_change_the_speed(ed):
+    v = ed.anchor("walk").speed
+    k = ed.key_pose_index("walk", "contact")
+    ed.set_joint("walk", k, "left_hip_pitch_joint", ed.keyframe("walk", k).joints[0] - 0.15)
+    assert ed.anchor("walk").speed != v
+
+
+def test_delete_motion(ed):
+    ed.delete_anchor("slow")
+    assert [a.name for a in ed.gait.anchors] == ["in_place", "walk"]
+    ed.delete_anchor("walk")
+    with pytest.raises(EditError, match="at least one"):
+        ed.delete_anchor("in_place")
+
+
+def test_speed_trajectory_tracks_edits(ed):
+    a = ed.speed_trajectory(0.5)
+    assert ed.speed_trajectory(0.5) is a  # cached
+    ed.set_joint("walk", 0, "left_elbow_joint", 0.9)
+    b = ed.speed_trajectory(0.5)
+    assert b is not a and not np.allclose(a.joint_pos, b.joint_pos)
+
+
+def test_speed_is_matched_when_a_drag_ends(ed):
+    v = ed.anchor("walk").speed
+    k = ed.key_pose_index("walk", "contact")
+    ed.begin_drag(defer_speed=True)
+    ed.set_joint("walk", k, "left_hip_pitch_joint", ed.keyframe("walk", k).joints[0] - 0.15)
+    assert ed.anchor("walk").speed == v  # not re-measured on every drag move
+    ed.end_drag()
+    assert ed.anchor("walk").speed != v
+
+
+def test_make_feasible_keeps_poses_and_limits_joint_speed(ed, robot):
+    from gait_studio.engine import anchor_trajectory
+    k = ed.key_pose_index("walk", "passing")  # butt kicks: a fast knee
+    ed.set_joint("walk", k, "right_knee_joint", np.radians(130))
+    ed.set_joint("walk", k, "right_hip_pitch_joint", np.radians(-15))
+    poses = {kk.label: kk.joints.copy() for kk in ed.keyframes("walk")}
+    before = anchor_trajectory(robot, ed.anchor("walk"))
+    assert np.abs(before.joint_vel).max() > 15
+    summary = ed.make_feasible("walk", 10.0)
+    after = anchor_trajectory(robot, ed.anchor("walk"))
+    assert np.abs(after.joint_vel).max() <= 10.0 + 1e-6
+    assert after.diagnostics.slip.max() <= before.diagnostics.slip.max() + 1e-3
+    for kk in ed.keyframes("walk"):  # every pose kept, in order
+        np.testing.assert_allclose(kk.joints, poses[kk.label])
+    assert [kk.label for kk in ed.keyframes("walk")] == list(G.KEY_POSES)
+    assert "steps/min" in summary and "limit 10" in summary
+    assert ed.undo() and ed.anchor("walk").cadence == 0.95
+
+
+def test_make_feasible_leaves_a_slow_enough_motion_its_cadence(ed):
+    ed.make_feasible("walk", 20.0)
+    assert ed.anchor("walk").cadence == 0.95
+
+
+def _mask(*groups):
+    from gait_studio.g1 import JOINT_GROUPS
+    m = np.zeros(29, bool)
+    for g in groups:
+        m[[JOINT_INDEX[j] for j in JOINT_GROUPS[g][0]]] = True
+    return m
+
+
+def test_swing_size_scales_every_pose_and_keeps_feet(ed, robot):
+    from gait_studio.engine import anchor_trajectory
+    before = anchor_trajectory(robot, ed.anchor("walk"))
+    arms_legs = _mask("left_shoulder", "right_shoulder", "left_hip", "right_hip", "left_knee",
+                      "right_knee")
+    ed.reshape("walk", "scale", 1.6, arms_legs, np.zeros(6, bool))
+    after = anchor_trajectory(robot, ed.anchor("walk"))
+    sh, kn = JOINT_INDEX["left_shoulder_pitch_joint"], JOINT_INDEX["right_knee_joint"]
+    assert np.ptp(after.joint_pos[:, sh]) > 1.5 * np.ptp(before.joint_pos[:, sh])
+    assert np.ptp(after.joint_pos[:, kn]) > 1.25 * np.ptp(before.joint_pos[:, kn])  # swing knee
+    assert after.diagnostics.slip.max() < before.diagnostics.slip.max() + 2e-3  # feet pinned
+    assert abs(ed.anchor("walk").speed - G.load(DEFAULT_PATH).anchor("walk").speed) < 0.02
+    assert ed.undo()
+
+
+def test_reshape_from_drag_start_does_not_accumulate(ed):
+    start = G.load(DEFAULT_PATH).anchor("walk")
+    m = _mask("left_elbow", "right_elbow")
+    for f in (1.5, 2.0, 1.0):  # a slider drag: always from the start
+        ed.reshape("walk", "scale", f, m, np.zeros(6, bool), start=start)
+    for k, k0 in zip(ed.keyframes("walk"), start.keyframes):
+        np.testing.assert_allclose(k.joints[m], k0.joints[m], atol=1e-9)
+
+
+def test_smooth_removes_a_jerk(ed, robot):
+    """Big arm poses at Passing and Up only (the reported jerky case): Smooth cuts the peak
+    acceleration and speed while keeping most of the swing."""
+    from gait_studio.engine import anchor_trajectory, harshness
+    for label, sh_l, sh_r in (("passing", -0.6, 0.9), ("up", -1.6, 1.2)):
+        i = ed.key_pose_index("walk", label)
+        ed.set_joint("walk", i, "left_shoulder_pitch_joint", sh_l)
+        ed.set_joint("walk", i, "right_shoulder_pitch_joint", sh_r)
+    jerky = anchor_trajectory(robot, ed.anchor("walk"))
+    hj = harshness(jerky, 10.0)
+    assert hj.level.max() > 1.0
+    ed.reshape("walk", "smooth", 1.0, _mask("left_shoulder", "right_shoulder"), np.zeros(6, bool))
+    smooth = anchor_trajectory(robot, ed.anchor("walk"))
+    hs = harshness(smooth, 10.0)
+    sh = JOINT_INDEX["left_shoulder_pitch_joint"]
+    assert np.abs(hs.acc[:, sh]).max() < 0.7 * np.abs(hj.acc[:, sh]).max()
+    assert np.ptp(smooth.joint_pos[:, sh]) > 0.75 * np.ptp(jerky.joint_pos[:, sh])

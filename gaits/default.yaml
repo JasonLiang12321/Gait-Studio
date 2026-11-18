@@ -169,7 +169,7 @@ anchors:
       right_wrist_pitch_joint: 0.0
       right_wrist_yaw_joint: 0.0
 - name: slow
-  speed: 0.35
+  speed: 0.351
   cadence: 0.85
   timing:
     liftoff: 0.62
@@ -335,7 +335,7 @@ anchors:
       right_wrist_pitch_joint: 0.0
       right_wrist_yaw_joint: 0.0
 - name: walk
-  speed: 0.7
+  speed: 0.702
   cadence: 0.95
   timing:
     liftoff: 0.6

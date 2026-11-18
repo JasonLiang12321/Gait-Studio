@@ -77,11 +77,17 @@ class Timing:
 
 @dataclasses.dataclass
 class Anchor:
+    """One authored motion. `speed` is the speed its poses walk at (the editor matches it to
+    how fast the planted feet move back); `name` is only a stable id inside the file. Speeds
+    between motions are interpolated (engine Stage B)."""
+
     name: str
     speed: float  # m/s
     cadence: float  # cycles/s (one cycle = two steps)
     timing: Timing
     keyframes: list[Keyframe]
+    created: int = dataclasses.field(default=0, compare=False)  # age, for speed ties
+
 
     @property
     def period(self) -> float:
@@ -91,8 +97,26 @@ class Anchor:
     def stride(self) -> float:
         return self.speed / self.cadence
 
+    @property
+    def title(self) -> str:
+        return speed_title(self.speed)
+
     def sorted_keyframes(self) -> list[Keyframe]:
         return sorted(self.keyframes, key=lambda k: k.phase)
+
+
+def speed_title(speed: float) -> str:
+    return f"{speed:.2f} m/s"
+
+
+def new_anchor_name(taken: set[str], speed: float) -> str:
+    """A fresh anchor id for a motion at `speed` (e.g. "v0.45", "v0.45b")."""
+    base = f"v{speed:.2f}"
+    name, n = base, 0
+    while name in taken:
+        n += 1
+        name = f"{base}{chr(ord('a') + n)}"
+    return name
 
 
 @dataclasses.dataclass
@@ -182,6 +206,7 @@ KEY_POSE_INFO = {
     "up": "body rises before the next contact",
 }
 INBETWEEN_LABEL = "in-between"
+POSE_LABELS = {"contact": "Contact", "down": "Down", "passing": "Passing", "up": "Up"}
 
 
 def key_pose_phases(t: Timing) -> dict[str, float]:
@@ -262,10 +287,11 @@ def validate(g: Gait) -> None:
     if len(set(names)) != len(names):
         _fail(f"anchor names must be unique: {names}")
     speeds = [a.speed for a in g.anchors]
-    if any(b <= a for a, b in zip(speeds, speeds[1:])):
-        _fail(f"anchor speeds must be strictly increasing: {speeds}")
+    if any(b < a for a, b in zip(speeds, speeds[1:])):
+        _fail("motions must be listed slowest first: " + ", ".join(speed_title(v)
+                                                                     for v in speeds))
     for a in g.anchors:
-        w = f"anchor {a.name!r}"
+        w = f"motion at {a.title}"
         if a.speed < 0:
             _fail(f"{w}: speed must be >= 0")
         if not (0.2 <= a.cadence <= 2.5):
@@ -340,7 +366,7 @@ def from_dict(d: dict) -> Gait:
     for i, ad in enumerate(d["anchors"]):
         w = f"anchors[{i}]"
         akeys = {"name", "speed", "cadence", "timing", "keyframes"}
-        _check_keys(ad, akeys, akeys, w)
+        _check_keys(ad, akeys, akeys - {"name"}, w)  # name optional: an id, made if missing
         _check_keys(ad["timing"], set(_TIMING_FIELDS), set(_TIMING_FIELDS), f"{w}.timing")
         kfs = []
         for j, kd in enumerate(ad["keyframes"]):
@@ -356,12 +382,15 @@ def from_dict(d: dict) -> Gait:
                 joints=np.array([float(kd["joints"][n]) for n in JOINT_NAMES]),
             ))
         anchors.append(Anchor(
-            name=str(ad["name"]),
+            name=str(ad["name"]) if "name" in ad else new_anchor_name(
+                {a.name for a in anchors}, float(ad["speed"])),
             speed=float(ad["speed"]),
             cadence=float(ad["cadence"]),
             timing=Timing(**{f: float(ad["timing"][f]) for f in _TIMING_FIELDS}),
             keyframes=kfs,
         ))
+    for i, a in enumerate(anchors):
+        a.created = i  # file order: of two motions at one speed, the first is the older
     g = Gait(anchors=anchors, symmetric=bool(d["symmetric"]), robot=str(d["robot"]),
              schema_version=int(d["schema_version"]))
     validate(g)

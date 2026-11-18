@@ -55,11 +55,14 @@ class LimbIK:
     def solve_foot(self, qpos: np.ndarray, side: str, pivot: str, target_pos: np.ndarray,
                    target_quat: np.ndarray, *, iters: int = 100, tol: float = 1e-6,
                    damping: float = 1e-4, soft_limits: bool = True,
-                   fixed: tuple[str, ...] = (), move_pelvis: bool = False) -> IKResult:
+                   fixed: tuple[str, ...] = (), move_pelvis: bool = False,
+                   posture: np.ndarray | None = None, posture_gain: float = 0.2) -> IKResult:
         """Move `side` leg so the pivot site reaches target_pos and the foot frame target_quat.
 
         `fixed` leg joints keep their values; `move_pelvis` also lets the pelvis translate
-        (its orientation stays), which is how a planted leg's joints can be set directly."""
+        (its orientation stays), which is how a planted leg's joints can be set directly.
+        `posture` (qpos) pulls the free joints toward it in the task's null space, so redundant
+        solutions stay near that pose instead of drifting to extremes."""
         m, d = self.model, self.data
         ji, qadr, dadr = self._leg[side]
         keep = np.array([n not in fixed for n in LEG_JOINTS[side]])
@@ -72,6 +75,7 @@ class LimbIK:
         q = qpos.copy()
         cur_quat = np.empty(4)
         err_rot = np.empty(3)
+        q_post = None if posture is None else posture[qadr]
         pe = re = np.inf
         for it in range(1, iters + 1):
             self._forward(q)
@@ -85,7 +89,12 @@ class LimbIK:
             mujoco.mj_jacSite(m, d, self._jacp, self._jacr, sid)
             J = np.vstack([self._jacp[:, cols], self._jacr[:, cols]])
             e = np.concatenate([e_pos, e_rot])
-            dq = J.T @ np.linalg.solve(J @ J.T + damping * np.eye(6), e)
+            J_pinv = J.T @ np.linalg.inv(J @ J.T + damping * np.eye(6))
+            dq = J_pinv @ e
+            if q_post is not None:  # null-space pull: never fights the foot target
+                pull = np.zeros(len(cols))
+                pull[:n] = posture_gain * (q_post - q[qadr])
+                dq += (np.eye(len(cols)) - J_pinv @ J) @ pull
             dq *= min(1.0, 0.3 / (np.abs(dq).max() + 1e-12))
             q[qadr] = np.clip(q[qadr] + dq[:n], lo, hi)
             if move_pelvis:

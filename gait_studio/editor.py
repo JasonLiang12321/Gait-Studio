@@ -29,17 +29,22 @@ import numpy as np
 
 from gait_studio import gait as G
 from gait_studio.defaults import DEFAULT_PATH
-from gait_studio.engine import FootPose, Trajectory, anchor_trajectory, lift_above_floor
+from gait_studio.engine import (FootPose, Trajectory, anchor_signals, anchor_trajectory,
+                                blend_anchors,
+                                blend_signals, lift_above_floor, matched_speed,
+                                motion_at_speed, speed_trajectory, top_speed)
 from gait_studio.g1 import (FOOT_BODY, HAND_SITE, JOINT_GROUPS, JOINT_INDEX, LEG_JOINTS,
                             PELVIS_FIELDS, SIDES)
 from gait_studio.gait import (INBETWEEN_LABEL, KEY_POSES, Anchor, Gait, GaitValidationError,
                               Keyframe, Timing, is_key_pose, key_pose_phases)
+from gait_studio.feasible import make_feasible
 from gait_studio.ik import LimbIK
 from gait_studio.robot import Robot, quat_from_rpy, rpy_from_quat
 
 UNDO_LIMIT = 200
 PHASE_RES = 1e-3
 ROLL_MAX = (0.2, 0.35)  # rad: heel strike / toe off at full heel-toe roll
+SMOOTH_HARMONICS = 3  # "smooth" keeps the cycle's first 3 harmonics (removes spikes)
 REACH_TOL = 2e-4  # m (orientation counted as 0.1 m/rad): edits stop where IK can't follow
 
 
@@ -87,8 +92,14 @@ class GaitEditor:
         self._redo: list[Gait] = []
         self._in_drag = False
         self.dirty = False  # unsaved changes
+        self._speed_stale: set[str] = set()  # motions edited during a drag (speed not matched)
+        self._defer_speed = False
         self.version: dict[str, int] = {a.name: 0 for a in gait.anchors}
         self._traj: dict[str, tuple[int, Trajectory]] = {}
+        self.gait_version = 0  # bumped by every change to any motion
+        self._speed_traj: dict = {}
+        self._speed_ik = LimbIK(robot)  # for generating speeds (own scratch data)
+        self._top: dict = {}
         self._data = robot.new_data()
         self.lock = threading.RLock()
         self.notes: list[str] = []  # what normalising a loaded file changed
@@ -104,25 +115,41 @@ class GaitEditor:
 
     # -- key poses -----------------------------------------------------------------------------
 
-    def _snap_key_poses(self, a: Anchor) -> None:
-        """Put each key pose at its timing-derived phase (refuse if an in-between is there)."""
+    def _snap_key_poses(self, a: Anchor, old: Timing | None = None) -> None:
+        """Put key poses at their timing-derived phases (refuse if a keyframe is there).
+
+        With `old` (a timing edit), only key poses still where the old timing put them move:
+        one you moved yourself on the timeline stays where you put it."""
         target = key_pose_phases(a.timing)
-        others = [k for k in a.keyframes if not is_key_pose(k)]
+        before = key_pose_phases(old) if old is not None else None
+        moved = []
         for k in a.keyframes:
-            if is_key_pose(k):
+            if is_key_pose(k) and (before is None or
+                                   abs(k.phase - before[k.label]) < PHASE_RES / 2):
                 k.phase = target[k.label]
-        for k in others:
-            for label, ph in target.items():
-                if abs(k.phase - ph) < PHASE_RES / 2:
-                    raise EditError(f"this timing puts the {label} pose on the in-between at "
-                                    f"φ = {k.phase:.3f}; move or delete that in-between first")
+                moved.append(k)
+        for k in a.keyframes:
+            if any(k is m for m in moved):
+                continue
+            for m in moved:
+                if abs(k.phase - m.phase) < PHASE_RES / 2:
+                    raise EditError(f"this timing puts the {m.label} pose on the "
+                                    f"{'in-between' if not is_key_pose(k) else k.label} at "
+                                    f"φ = {k.phase:.3f}; move that one first")
+        self._check_key_order(a)
+
+    @staticmethod
+    def _check_key_order(a: Anchor) -> None:
+        order = [k.label for k in sorted(a.keyframes, key=lambda k: k.phase) if is_key_pose(k)]
+        if order != [lbl for lbl in KEY_POSES if lbl in order]:
+            raise EditError("key poses stay in order: Contact, Down, Passing, Up")
 
     def _normalise(self) -> None:
-        """Make every anchor carry the four key poses at their timing phases (on open/load)."""
+        """Make every anchor carry the four key poses (on open/load). Missing ones are added
+        at their timing phases; ones present stay where they are (you may have moved them)."""
         self.notes = []
         for a in self.gait.anchors:
             have = {k.label for k in a.keyframes if is_key_pose(k)}
-            before = {k.label: k.phase for k in a.keyframes if is_key_pose(k)}
             missing = [lbl for lbl in KEY_POSES if lbl not in have]
             if missing:
                 traj = anchor_trajectory(self.robot, a, ik=self.ik)
@@ -132,20 +159,25 @@ class GaitEditor:
                                    if abs(k.phase - phases[lbl]) >= PHASE_RES / 2]
                     pelvis, joints = self.robot.pose_from_qpos(traj.qpos_at(phases[lbl]))
                     a.keyframes.append(Keyframe(phases[lbl], pelvis, joints, lbl))
-                self.notes.append(f"{a.name}: added key pose(s) {', '.join(missing)} from the loop")
-            try:
-                self._snap_key_poses(a)
-            except EditError:  # an in-between sits on a key pose phase: drop it
-                target = set(key_pose_phases(a.timing).values())
-                a.keyframes = [k for k in a.keyframes if is_key_pose(k) or
-                               all(abs(k.phase - t) >= PHASE_RES / 2 for t in target)]
-                self._snap_key_poses(a)
-                self.notes.append(f"{a.name}: dropped an in-between sitting on a key pose")
-            moved = [lbl for lbl, ph in before.items()
-                     if abs(next(k.phase for k in a.keyframes if k.label == lbl) - ph) > 1e-9]
-            if moved:
-                self.notes.append(f"{a.name}: moved {', '.join(moved)} to match the timing")
+                self.notes.append(f"{a.title}: added key pose(s) {', '.join(missing)} from the "
+                                  "loop")
             a.keyframes.sort(key=lambda k: k.phase)
+            try:
+                self._check_key_order(a)
+            except EditError:
+                self._snap_key_poses(a)
+                self.notes.append(f"{a.title}: key poses were out of order; put back at their "
+                                  "timing phases")
+        if len({a.created for a in self.gait.anchors}) < len(self.gait.anchors):
+            for i, a in enumerate(self.gait.anchors):
+                a.created = i
+        for a in self.gait.anchors:
+            before = a.speed
+            self._match_speed(a)
+            if abs(a.speed - before) > 0.01:
+                self.notes.append(f"the motion saved at {G.speed_title(before)} walks at "
+                                  f"{a.title}: speed matched to its poses")
+        self._sort_anchors()
         G.validate(self.gait)
         if self.notes:
             self.dirty = True
@@ -189,6 +221,74 @@ class GaitEditor:
         self.store_trajectory(name, v, traj)
         return traj
 
+    def speed_trajectory(self, speed: float) -> Trajectory:
+        """The motion at any speed, interpolated between the anchors (cached per speed)."""
+        speed = round(float(speed), 3)
+        with self.lock:
+            cached = self._speed_traj.get(speed)
+            if cached and cached[0] == self.gait_version:
+                return cached[1]
+            version, anchors = self.gait_version, copy.deepcopy(self.gait.anchors)
+        traj = speed_trajectory(self.robot, anchors, speed)
+        with self.lock:
+            if len(self._speed_traj) > 64:
+                self._speed_traj.clear()
+            self._speed_traj[speed] = (version, traj)
+        return traj
+
+    def motion_at_speed(self, name: str, speed: float, stand_still: bool = True) -> Trajectory:
+        """Motion `name` generated at any speed (same style, stride scaled, legs re-solved;
+        standing still at 0 m/s unless `stand_still` is off); cached per (version, speed).
+        At the motion's own speed it is the motion itself."""
+        speed = round(float(speed), 3)
+        with self.lock:
+            key = (name, speed, stand_still)
+            cached = self._speed_traj.get(key)
+            if cached and cached[0] == self.version[name]:
+                return cached[1]
+            version, anchor = self.version[name], copy.deepcopy(self.anchor(name))
+        if abs(speed - anchor.speed) < 1e-9:
+            traj = self.trajectory(name)
+        else:
+            traj = motion_at_speed(self.robot, anchor, speed, ik=self._speed_ik,
+                                   stand_still=stand_still)
+        with self.lock:
+            if len(self._speed_traj) > 64:
+                self._speed_traj.clear()
+            self._speed_traj[key] = (version, traj)
+        return traj
+
+    def top_speed(self, name: str, max_joint_speed: float | None = None) -> tuple[float, str]:
+        """(fastest speed generated from motion `name`, "reach" | "joints" | "range"): before
+        its feet slide or a joint passes `max_joint_speed`. Cached per version and limit;
+        ~0.5 s to find."""
+        with self.lock:
+            cached = self._top.get((name, max_joint_speed))
+            if cached and cached[0] == self.version[name]:
+                return cached[1]
+            version, anchor = self.version[name], copy.deepcopy(self.anchor(name))
+        top = top_speed(self.robot, anchor, ik=LimbIK(self.robot),
+                        max_joint_speed=max_joint_speed)
+        with self.lock:
+            self._top[(name, max_joint_speed)] = (version, top)
+            self._top[(name, "latest")] = (version, top)
+        return top
+
+    def latest_top_speed(self, name: str) -> tuple[float, str] | None:
+        """The last top speed found (maybe for an older version), without computing."""
+        cached = self._top.get((name, "latest"))
+        return cached[1] if cached else None
+
+    @property
+    def speed_range(self) -> tuple[float, float]:
+        active = blend_anchors(self.gait.anchors)
+        return active[0].speed, active[-1].speed
+
+    def anchor_at(self, speed: float) -> str | None:
+        """The motion used at this speed (within 5 mm/s), if any."""
+        return next((a.name for a in blend_anchors(self.gait.anchors)
+                     if abs(a.speed - speed) <= 0.005 + 1e-9), None)  # 0.01 slider grid
+
     def latest_trajectory(self, name: str) -> tuple[Trajectory | None, bool]:
         """(most recent trajectory, is_current) without computing."""
         with self.lock:
@@ -220,6 +320,11 @@ class GaitEditor:
                     a.keyframes.sort(key=lambda k: k.phase)
                     if name is None or a.name == name:
                         self._propagate(a)
+                        if self._in_drag and self._defer_speed:  # once, at the drag end
+                            self._speed_stale.add(a.name)
+                        else:
+                            self._match_speed(a)
+                self._sort_anchors()
                 G.validate(self.gait)
             except (GaitValidationError, EditError) as e:
                 self.gait = before
@@ -229,6 +334,20 @@ class GaitEditor:
             self.dirty = True
             for a in self.gait.anchors if name is None else [self.anchor(name)]:
                 self.version[a.name] = self.version.get(a.name, 0) + 1
+            self.gait_version += 1
+
+    def _match_speed(self, a: Anchor) -> None:
+        """A motion walks at the speed its poses step at (how fast the planted feet move back
+        under the body); edits to poses, timing or cadence change it."""
+        a.speed = round(matched_speed(self.robot, a), 3)
+
+    def _sort_anchors(self) -> None:
+        self.gait.anchors.sort(key=lambda a: (a.speed, a.created))
+
+    def ignored(self, name: str) -> bool:
+        """True if another (older) motion walks at the same speed, so this one isn't used for
+        the speeds in between (until its steps give it a speed of its own)."""
+        return all(a.name != name for a in blend_anchors(self.gait.anchors))
 
     def _propagate(self, a: Anchor) -> None:
         """Following keyframes take the previous keyframe's pose (stance feet re-planted)."""
@@ -249,15 +368,30 @@ class GaitEditor:
         del self._undo[:-UNDO_LIMIT]
         self._redo.clear()
 
-    def begin_drag(self) -> None:
+    def begin_drag(self, defer_speed: bool = False) -> None:
+        """Start one undo step for many edits. `defer_speed`: match the motion's speed when
+        the drag ends instead of on every edit (~13 ms each; for pointer drags)."""
         with self.lock:
             if not self._in_drag:
                 self._push_undo(copy.deepcopy(self.gait))
                 self._in_drag = True
+                self._defer_speed = defer_speed
 
     def end_drag(self) -> None:
         with self.lock:
             self._in_drag = False
+            stale, self._speed_stale = self._speed_stale, set()
+            changed = False
+            for a in self.gait.anchors:
+                if a.name in stale:
+                    before = a.speed
+                    self._match_speed(a)
+                    if a.speed != before:
+                        self.version[a.name] = self.version.get(a.name, 0) + 1
+                        changed = True
+            if changed:
+                self._sort_anchors()
+                self.gait_version += 1
 
     @property
     def can_undo(self) -> bool:
@@ -282,6 +416,7 @@ class GaitEditor:
             self.dirty = True
             for a in self.gait.anchors:
                 self.version[a.name] = self.version.get(a.name, 0) + 1
+            self.gait_version += 1
             return True
 
     # -- keyframe edits ------------------------------------------------------------------------
@@ -317,12 +452,19 @@ class GaitEditor:
             kfs.pop(idx)
 
     def move_keyframe(self, name: str, idx: int, phase: float) -> int:
+        """Move a keyframe along the step. Key poses keep their order (Contact, Down, Passing,
+        Up); its pose is unchanged (stance feet re-planted for the new phase)."""
         k = self.keyframe(name, idx)
         with self._edit(name):
-            if is_key_pose(k):
-                raise EditError(f"the {k.label} key pose is placed by the timing; change the "
-                                "timing to move it")
             k.phase = self._check_new_phase(name, phase, ignore=idx)
+            self._check_key_order(self.anchor(name))
+            k.follows = False
+            q0 = self.keyframe_qpos(name, self._index_of(name, k))
+            if self.auto_plant:  # the feet planted there may differ
+                a = self.anchor(name)
+                q, _ = self._plant(a.timing, k.phase, q0.copy(), q0,
+                                   self._contact_sides(a.timing, k.phase))
+                k.pelvis, k.joints = self.robot.pose_from_qpos(q)
         return self._index_of(name, k)
 
     def set_label(self, name: str, idx: int, label: str) -> None:
@@ -346,6 +488,19 @@ class GaitEditor:
     def _contact_sides(timing: Timing, phase: float) -> list[str]:
         return [s for s in SIDES if G.contact_state(timing, phase, s).in_contact]
 
+    @staticmethod
+    def _pinned_sides(timing: Timing, phase: float, eps: float = 0.005
+                      ) -> list[tuple[str, float]]:
+        """(foot, phase it is on the ground) for feet down at `phase` or a moment either side:
+        a pose on a touchdown or a liftoff (Contact, Down) still has that foot on its spot."""
+        out = []
+        for s in SIDES:
+            ph = next(((phase + d) % 1.0 for d in (0.0, -eps, eps)
+                       if G.contact_state(timing, (phase + d) % 1.0, s).in_contact), None)
+            if ph is not None:
+                out.append((s, ph))
+        return out
+
     def follows(self, name: str, idx: int) -> bool:
         """True while this pose still copies the previous one (see the module docstring)."""
         return self.keyframe(name, idx).follows
@@ -364,9 +519,9 @@ class GaitEditor:
             pivot, pos, quat = self._plant_target(timing, phase, s, q_ref)
             if s == moved:
                 res = self.ik.solve_foot(q, s, pivot, pos, quat, iters=150, fixed=fixed,
-                                         move_pelvis=True)
+                                         move_pelvis=True, posture=q_ref)
             else:
-                res = self.ik.solve_foot(q, s, pivot, pos, quat, iters=100)
+                res = self.ik.solve_foot(q, s, pivot, pos, quat, iters=100, posture=q_ref)
             q, err = res.qpos, max(err, res.pos_err, res.rot_err * 0.1)
         return q, err
 
@@ -398,14 +553,17 @@ class GaitEditor:
         self.last_reach = Reach(t, err)
         return q
 
-    def set_joint(self, name: str, idx: int, joint: str, value: float) -> float:
+    def set_joint(self, name: str, idx: int, joint: str, value: float,
+                  start: np.ndarray | None = None) -> float:
         """Set one joint (clamped to the soft limits, reach-limited). Returns the applied value.
-        On a planted leg the foot stays put and the pelvis follows."""
+        On a planted leg the foot stays put and the pelvis follows. `start` is the pose a drag
+        began from: every update is solved from it (not from the previous update), so a drag
+        never accumulates drift and dragging back returns exactly to where it started."""
         j = JOINT_INDEX[joint]
         adr = self.robot.qpos_adr[j]
         lo, hi = self.robot.soft_range[j]
         v = float(np.clip(value, lo, hi))
-        q0 = self.keyframe_qpos(name, idx)
+        q0 = self.keyframe_qpos(name, idx) if start is None else start
 
         def solve_q(t):
             q = q0.copy()
@@ -675,18 +833,20 @@ class GaitEditor:
         ref = self._reference_anchor(name)
         with self._edit(name):
             a = self.anchor(name)
+            old = a.timing
             a.timing = copy.deepcopy(ref.timing)
             a.speed, a.cadence = ref.speed, ref.cadence
-            self._snap_key_poses(a)
+            self._snap_key_poses(a, old)
 
     # -- anchor parameters ---------------------------------------------------------------------
 
     def set_timing(self, name: str, **fields: float) -> None:
         with self._edit(name):
             a = self.anchor(name)
+            old = a.timing
             a.timing = dataclasses.replace(a.timing, **fields)
             G.validate_timing(a.timing, name)
-            self._snap_key_poses(a)
+            self._snap_key_poses(a, old)
 
     # Simple timing controls (stage 2 of the workflow: poses first, then timing).
 
@@ -694,8 +854,8 @@ class GaitEditor:
         with self._edit(name):
             a = self.anchor(name)
             G.validate_timing(t, name)
-            a.timing = t
-            self._snap_key_poses(a)
+            old, a.timing = a.timing, t
+            self._snap_key_poses(a, old)
 
     def set_ground_time(self, name: str, liftoff: float) -> None:
         """How long each foot stays down (fraction of the cycle); heel-off keeps its lead."""
@@ -739,16 +899,140 @@ class GaitEditor:
                                    heel_off=min(t.liftoff - 0.15, 0.45),
                                    heel_strike_angle=0.1, toe_off_angle=0.2)
                 a.timing = dataclasses.replace(r, liftoff=t.liftoff)
-            self._snap_key_poses(a)
+            self._snap_key_poses(a, t)
 
-    def set_motion(self, name: str, speed: float | None = None,
-                   cadence: float | None = None) -> None:
+    def set_motion(self, name: str, cadence: float) -> None:
+        """Change a motion's cadence. Its speed follows (same steps, taken faster): a motion's
+        speed is always the one its poses walk at."""
+        with self._edit(name):
+            self.anchor(name).cadence = float(cadence)
+
+    # -- motions at different speeds -----------------------------------------------------------
+
+    def add_anchor(self, speed: float) -> str:
+        """Author a new motion near `speed`. It starts as the motion interpolated at that
+        speed, so it walks at about that speed. Outside the current range it starts as a copy
+        of the nearest motion, which walks at that motion's speed (and is ignored as a tie)
+        until its steps are lengthened or shortened. Returns its id."""
+        speed = round(float(speed), 2)
+        if not (0.0 <= speed <= 3.0):
+            raise EditError("speed must be between 0 and 3 m/s")
+        if self.anchor_at(speed) is not None:
+            raise EditError(f"there is already a motion at {G.speed_title(speed)}")
+        with self.lock:
+            anchors = self.gait.anchors
+            lo, hi = self.speed_range
+            if speed < lo or speed > hi:  # no interpolation there: copy the nearest motion
+                new = copy.deepcopy(blend_anchors(anchors)[0 if speed < lo else -1])
+                for k in new.keyframes:
+                    k.follows = False
+            else:
+                sig = blend_signals(self.robot, anchors, speed)
+                timing = Timing(*[round(x, 4) for x in dataclasses.astuple(sig.timing)])
+                kfs = []
+                for label, ph in key_pose_phases(timing).items():
+                    pelvis = sig.pelvis(ph)
+                    joints = np.clip(sig.joints(ph), *self.robot.soft_range.T)
+                    kfs.append(Keyframe(ph, pelvis, joints, label))
+                new = Anchor("", speed, round(sig.cadence, 4), timing, kfs)
+            new.name = G.new_anchor_name({a.name for a in anchors}, speed)
+            new.speed = speed
+            new.created = max(a.created for a in anchors) + 1
+            with self._edit(new.name):
+                self.gait.anchors.append(new)
+                self._snap_key_poses(new)
+            return new.name
+
+    def make_feasible(self, name: str, max_joint_speed: float) -> str:
+        """Re-time motion `name` so no joint exceeds `max_joint_speed` (rad/s) and its feet
+        slide no more than before (see feasible.py): poses kept, moved in time, cadence lowered
+        only as needed. One undo step. Returns a summary."""
+        if not (0.5 <= max_joint_speed <= 50.0):
+            raise EditError("max joint speed must be between 0.5 and 50 rad/s")
+        with self.lock:
+            src = copy.deepcopy(self.anchor(name))
+        res = make_feasible(self.robot, src, float(max_joint_speed))
+        labels = [G.POSE_LABELS.get(k.label, "in-between") for k in
+                  sorted(src.keyframes, key=lambda k: k.phase)]
         with self._edit(name):
             a = self.anchor(name)
-            if speed is not None:
-                a.speed = float(speed)
-            if cadence is not None:
-                a.cadence = float(cadence)
+            a.timing, a.cadence = res.anchor.timing, res.anchor.cadence
+            a.keyframes = res.anchor.keyframes
+        return res.summary(labels)
+
+    def reshape(self, name: str, kind: str, amount: float, joint_mask: np.ndarray,
+                pelvis_mask: np.ndarray, start: Anchor | None = None) -> None:
+        """Change the masked joints / pelvis fields in every pose at once, like an animation
+        tool's "scale keys" / "smooth keys" over the whole cycle:
+
+        - "scale": each value moves away from (amount > 1) or toward (< 1) its average over
+          the cycle; the swing keeps its timing and shape, only bigger or smaller.
+        - "smooth": each value moves `amount` (0..1) of the way onto a smooth periodic curve
+          through the motion (its first SMOOTH_HARMONICS harmonics), removing spikes.
+
+        Computed from `start` (the motion when a slider drag began), so a drag never
+        accumulates. Joints are clamped to their limits. Planted feet stay pinned where they
+        were (the planted leg follows the body), so the stride doesn't change and nothing
+        slides more: exaggerating a leg exaggerates its swing."""
+        a0 = copy.deepcopy(start if start is not None else self.anchor(name))
+        sig = anchor_signals(self.robot, a0)
+        n = 200
+        phases = np.arange(n) / n
+        J = np.array([sig.joints(p) for p in phases])
+        Pv = np.array([sig.pelvis(p) for p in phases])
+        if kind == "scale":
+            mj, mp = J.mean(axis=0), Pv.mean(axis=0)
+
+            def target(k):
+                return (mj + amount * (k.joints - mj), mp + amount * (k.pelvis - mp))
+        elif kind == "smooth":
+            H = SMOOTH_HARMONICS
+            cj, cp = np.fft.rfft(J, axis=0)[:H + 1] / n, np.fft.rfft(Pv, axis=0)[:H + 1] / n
+            h = np.arange(H + 1)
+            w = np.where(h == 0, 1.0, 2.0)
+
+            def curve(c, phase):
+                return np.real((c * (w * np.exp(2j * np.pi * h * phase))[:, None]).sum(0))
+
+            def target(k):
+                fj, fp = curve(cj, k.phase), curve(cp, k.phase)
+                return (k.joints + amount * (fj - k.joints), k.pelvis + amount * (fp - k.pelvis))
+        else:
+            raise ValueError(kind)
+        jm, pm = np.asarray(joint_mask, bool), np.asarray(pelvis_mask, bool)
+        with self._edit(name):
+            a = self.anchor(name)
+            if len(a.keyframes) != len(a0.keyframes):
+                raise EditError("the poses changed during the drag")
+            for k, k0 in zip(a.keyframes, sorted(a0.keyframes, key=lambda k: k.phase)):
+                tj, tp = target(k0)
+                joints, pelvis = k0.joints.copy(), k0.pelvis.copy()
+                joints[jm] = np.clip(tj[jm], *self.robot.soft_range[jm].T)
+                pelvis[pm] = tp[pm]
+                k.joints, k.pelvis, k.follows = joints, pelvis, False
+                if self.auto_plant:  # planted feet stay exactly where they were (pinned)
+                    q = self.robot.qpos_from_pose(k.pelvis, k.joints)
+                    q_ref = self.robot.qpos_from_pose(k0.pelvis, k0.joints)
+                    for side, ph in self._pinned_sides(a.timing, k.phase):
+                        q, _ = self._plant(a.timing, ph, q, q_ref, [side])
+                    k.pelvis, k.joints = self.robot.pose_from_qpos(q)
+
+    def reset_motion(self, name: str) -> None:
+        """Replace this motion's poses, timing and cadence with the default walk's (one undo
+        step)."""
+        ref = self._reference_anchor(name)
+        with self._edit(name):
+            a = self.anchor(name)
+            a.timing, a.cadence = ref.timing, ref.cadence
+            a.keyframes = copy.deepcopy(ref.keyframes)
+            for k in a.keyframes:
+                k.follows = False
+
+    def delete_anchor(self, name: str) -> None:
+        if len(self.gait.anchors) == 1:
+            raise EditError("the gait needs at least one motion")
+        with self._edit(None):
+            self.gait.anchors = [a for a in self.gait.anchors if a.name != name]
 
     # -- hands / feet world poses for handles --------------------------------------------------
 
