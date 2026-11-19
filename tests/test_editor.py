@@ -73,12 +73,13 @@ def test_timing_moves_key_poses(ed):
     assert phases(ed) == [0.0, 0.1, 0.3, 0.4]
 
 
-def test_timing_refused_when_key_pose_would_land_on_inbetween(ed):
+def test_key_pose_landing_on_an_inbetween_replaces_it(ed):
+    """A timing edit that puts a key pose on an in-between (e.g. a filmstrip frame) drops
+    the in-between instead of refusing."""
     ed.add_keyframe("walk", 0.14)
-    before = G.dumps(ed.gait)
-    with pytest.raises(EditError, match="in-between"):
-        ed.set_timing("walk", liftoff=0.64)  # down -> 0.14
-    assert G.dumps(ed.gait) == before
+    ed.set_timing("walk", liftoff=0.64)  # down -> 0.14
+    got = [(k.phase, k.label) for k in ed.keyframes("walk")]
+    assert (0.14, "down") in got and len(got) == 4
 
 
 def test_open_adds_missing_key_poses(robot, ik, tmp_path):
@@ -546,28 +547,8 @@ def test_speed_is_matched_when_a_drag_ends(ed):
     assert ed.anchor("walk").speed != v
 
 
-def test_make_feasible_keeps_poses_and_limits_joint_speed(ed, robot):
-    from gait_studio.engine import anchor_trajectory
-    k = ed.key_pose_index("walk", "passing")  # butt kicks: a fast knee
-    ed.set_joint("walk", k, "right_knee_joint", np.radians(130))
-    ed.set_joint("walk", k, "right_hip_pitch_joint", np.radians(-15))
-    poses = {kk.label: kk.joints.copy() for kk in ed.keyframes("walk")}
-    before = anchor_trajectory(robot, ed.anchor("walk"))
-    assert np.abs(before.joint_vel).max() > 15
-    summary = ed.make_feasible("walk", 10.0)
-    after = anchor_trajectory(robot, ed.anchor("walk"))
-    assert np.abs(after.joint_vel).max() <= 10.0 + 1e-6
-    assert after.diagnostics.slip.max() <= before.diagnostics.slip.max() + 1e-3
-    for kk in ed.keyframes("walk"):  # every pose kept, in order
-        np.testing.assert_allclose(kk.joints, poses[kk.label])
-    assert [kk.label for kk in ed.keyframes("walk")] == list(G.KEY_POSES)
-    assert "steps/min" in summary and "limit 10" in summary
-    assert ed.undo() and ed.anchor("walk").cadence == 0.95
 
 
-def test_make_feasible_leaves_a_slow_enough_motion_its_cadence(ed):
-    ed.make_feasible("walk", 20.0)
-    assert ed.anchor("walk").cadence == 0.95
 
 
 def _mask(*groups):
@@ -602,20 +583,19 @@ def test_reshape_from_drag_start_does_not_accumulate(ed):
         np.testing.assert_allclose(k.joints[m], k0.joints[m], atol=1e-9)
 
 
-def test_smooth_removes_a_jerk(ed, robot):
-    """Big arm poses at Passing and Up only (the reported jerky case): Smooth cuts the peak
-    acceleration and speed while keeping most of the swing."""
-    from gait_studio.engine import anchor_trajectory, harshness
-    for label, sh_l, sh_r in (("passing", -0.6, 0.9), ("up", -1.6, 1.2)):
-        i = ed.key_pose_index("walk", label)
-        ed.set_joint("walk", i, "left_shoulder_pitch_joint", sh_l)
-        ed.set_joint("walk", i, "right_shoulder_pitch_joint", sh_r)
-    jerky = anchor_trajectory(robot, ed.anchor("walk"))
-    hj = harshness(jerky, 10.0)
-    assert hj.level.max() > 1.0
-    ed.reshape("walk", "smooth", 1.0, _mask("left_shoulder", "right_shoulder"), np.zeros(6, bool))
-    smooth = anchor_trajectory(robot, ed.anchor("walk"))
-    hs = harshness(smooth, 10.0)
-    sh = JOINT_INDEX["left_shoulder_pitch_joint"]
-    assert np.abs(hs.acc[:, sh]).max() < 0.7 * np.abs(hj.acc[:, sh]).max()
-    assert np.ptp(smooth.joint_pos[:, sh]) > 0.75 * np.ptp(jerky.joint_pos[:, sh])
+
+def test_add_frames_fixes_poses_at_those_times(ed):
+    """Selected frames become poses fixed at their times (one undo step), posed as the motion
+    passed through them; frames on a pose are skipped."""
+    from gait_studio.engine import anchor_trajectory
+    tr = anchor_trajectory(ed.robot, ed.anchor("walk"))
+    n = len(ed.keyframes("walk"))
+    idx = ed.add_frames("walk", [0.062, 0.188, 0.0, 0.102])  # 0.0 Contact, 0.102 ~ Down
+    assert len(idx) == 2 and len(ed.keyframes("walk")) == n + 2
+    for i, ph in zip(idx, (0.062, 0.188)):
+        k = ed.keyframes("walk")[i]
+        assert k.phase == ph and not G.is_key_pose(k)
+        np.testing.assert_allclose(k.joints, tr.qpos_at(ph)[7:], atol=1e-9)
+    assert ed.add_frames("walk", [0.062]) == []
+    ed.undo()
+    assert len(ed.keyframes("walk")) == n

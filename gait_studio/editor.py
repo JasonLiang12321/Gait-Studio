@@ -37,14 +37,18 @@ from gait_studio.g1 import (FOOT_BODY, HAND_SITE, JOINT_GROUPS, JOINT_INDEX, LEG
                             PELVIS_FIELDS, SIDES)
 from gait_studio.gait import (INBETWEEN_LABEL, KEY_POSES, Anchor, Gait, GaitValidationError,
                               Keyframe, Timing, is_key_pose, key_pose_phases)
-from gait_studio.feasible import make_feasible
 from gait_studio.ik import LimbIK
 from gait_studio.robot import Robot, quat_from_rpy, rpy_from_quat
 
 UNDO_LIMIT = 200
 PHASE_RES = 1e-3
 ROLL_MAX = (0.2, 0.35)  # rad: heel strike / toe off at full heel-toe roll
-SMOOTH_HARMONICS = 3  # "smooth" keeps the cycle's first 3 harmonics (removes spikes)
+# The Style panel's values (see GaitEditor.style_values / set_style).
+STYLE_KEYS = {"height": "Height", "lean": "Lean", "knee_lift": "Knee lift",
+              "heel_kick": "Heel kick", "arms": "Arm swing", "elbows": "Elbows",
+              "bounce": "Bounce", "sway": "Sway", "step_length": "Step length",
+              "step_time": "Step time"}
+FRAME_SNAP = 0.006  # a frame this close (phase) to a key pose is that pose (no in-between)
 REACH_TOL = 2e-4  # m (orientation counted as 0.1 m/rad): edits stop where IK can't follow
 
 
@@ -104,6 +108,9 @@ class GaitEditor:
         self.lock = threading.RLock()
         self.notes: list[str] = []  # what normalising a loaded file changed
         self.auto_plant = True  # keep stance feet on the floor through every pose edit
+        # Playback locks planted feet to the ground (legs IK-solved), so they never slide.
+        # Off: the poses play exactly as authored and slides are reported.
+        self._lock_feet = False
         self.last_reach = Reach(1.0, 0.0)
         self._reference: Gait | None = None  # the default gait, for "revert"
         self._ref_traj: dict = {}
@@ -128,6 +135,9 @@ class GaitEditor:
                                    abs(k.phase - before[k.label]) < PHASE_RES / 2):
                 k.phase = target[k.label]
                 moved.append(k)
+        # An in-between (e.g. a filmstrip frame) a key pose lands on gives way to it.
+        a.keyframes = [k for k in a.keyframes if is_key_pose(k) or not any(
+            abs(k.phase - m.phase) < PHASE_RES / 2 for m in moved)]
         for k in a.keyframes:
             if any(k is m for m in moved):
                 continue
@@ -182,6 +192,19 @@ class GaitEditor:
         if self.notes:
             self.dirty = True
 
+    @property
+    def lock_feet(self) -> bool:
+        return self._lock_feet
+
+    @lock_feet.setter
+    def lock_feet(self, on: bool) -> None:
+        with self.lock:
+            if bool(on) != self._lock_feet:
+                self._lock_feet = bool(on)
+                self._traj.clear()  # every loop is solved again
+                for n in self.version:
+                    self.version[n] += 1
+
     def key_pose_index(self, name: str, label: str) -> int:
         return next(i for i, k in enumerate(self.keyframes(name)) if k.label == label)
 
@@ -217,7 +240,8 @@ class GaitEditor:
             if cached and cached[0] == v:
                 return cached[1]
             anchor = copy.deepcopy(self.anchor(name))
-        traj = anchor_trajectory(self.robot, anchor, ik=LimbIK(self.robot))
+        traj = anchor_trajectory(self.robot, anchor, ik=LimbIK(self.robot),
+                                 plant_feet=self.lock_feet)
         self.store_trajectory(name, v, traj)
         return traj
 
@@ -242,7 +266,7 @@ class GaitEditor:
         At the motion's own speed it is the motion itself."""
         speed = round(float(speed), 3)
         with self.lock:
-            key = (name, speed, stand_still)
+            key = (name, speed, stand_still, self.lock_feet)
             cached = self._speed_traj.get(key)
             if cached and cached[0] == self.version[name]:
                 return cached[1]
@@ -251,7 +275,7 @@ class GaitEditor:
             traj = self.trajectory(name)
         else:
             traj = motion_at_speed(self.robot, anchor, speed, ik=self._speed_ik,
-                                   stand_still=stand_still)
+                                   stand_still=stand_still, plant_feet=self.lock_feet)
         with self.lock:
             if len(self._speed_traj) > 64:
                 self._speed_traj.clear()
@@ -374,6 +398,7 @@ class GaitEditor:
         with self.lock:
             if not self._in_drag:
                 self._push_undo(copy.deepcopy(self.gait))
+                self._drag_base = self._undo[-1]  # the motion when the step began
                 self._in_drag = True
                 self._defer_speed = defer_speed
 
@@ -442,6 +467,39 @@ class GaitEditor:
             k = Keyframe(phase=phase, pelvis=pelvis, joints=joints, label=label)
             self.keyframes(name).append(k)
         return self._index_of(name, k)
+
+    @staticmethod
+    def frame_phases(n: int) -> list[float]:
+        """The phases of a filmstrip of n frames: the left step (the one you edit; the right
+        step mirrors it) split into n even time steps."""
+        return [round(i * G.STEP_SPAN / n, 3) for i in range(n)]
+
+    def add_frames(self, name: str, phases: list[float]) -> list[int]:
+        """Add a pose (an in-between, fixed at its time) at each of these phases, posed as the
+        motion passes through them; phases that already hold a pose (or are within
+        FRAME_SNAP of a key pose) are skipped. One undo step. Returns the new poses' indices."""
+        a = self.anchor(name)
+        todo = []
+        for ph in sorted({round(float(p), 3) for p in phases}):
+            if not (0.0 <= ph < G.STEP_SPAN):
+                raise EditError(f"phase must be in [0, 0.5) (the left step), got {ph:.3f}")
+            near = [min(abs(k.phase - ph), G.STEP_SPAN - abs(k.phase - ph))
+                    for k in a.keyframes]
+            if any(d < PHASE_RES / 2 or (d <= FRAME_SNAP and is_key_pose(k))
+                   for d, k in zip(near, a.keyframes)):
+                continue
+            todo.append(ph)
+        if not todo:
+            return []
+        traj = self.trajectory(name)
+        new = []
+        with self._edit(name):
+            for ph in todo:
+                pelvis, joints = self.robot.pose_from_qpos(traj.qpos_at(ph), base_x=0.0)
+                k = Keyframe(phase=ph, pelvis=pelvis, joints=joints, label=INBETWEEN_LABEL)
+                self.keyframes(name).append(k)
+                new.append(k)
+        return [self._index_of(name, k) for k in new]
 
     def delete_keyframe(self, name: str, idx: int) -> None:
         with self._edit(name):
@@ -943,32 +1001,12 @@ class GaitEditor:
                 self._snap_key_poses(new)
             return new.name
 
-    def make_feasible(self, name: str, max_joint_speed: float) -> str:
-        """Re-time motion `name` so no joint exceeds `max_joint_speed` (rad/s) and its feet
-        slide no more than before (see feasible.py): poses kept, moved in time, cadence lowered
-        only as needed. One undo step. Returns a summary."""
-        if not (0.5 <= max_joint_speed <= 50.0):
-            raise EditError("max joint speed must be between 0.5 and 50 rad/s")
-        with self.lock:
-            src = copy.deepcopy(self.anchor(name))
-        res = make_feasible(self.robot, src, float(max_joint_speed))
-        labels = [G.POSE_LABELS.get(k.label, "in-between") for k in
-                  sorted(src.keyframes, key=lambda k: k.phase)]
-        with self._edit(name):
-            a = self.anchor(name)
-            a.timing, a.cadence = res.anchor.timing, res.anchor.cadence
-            a.keyframes = res.anchor.keyframes
-        return res.summary(labels)
-
     def reshape(self, name: str, kind: str, amount: float, joint_mask: np.ndarray,
                 pelvis_mask: np.ndarray, start: Anchor | None = None) -> None:
         """Change the masked joints / pelvis fields in every pose at once, like an animation
-        tool's "scale keys" / "smooth keys" over the whole cycle:
-
-        - "scale": each value moves away from (amount > 1) or toward (< 1) its average over
-          the cycle; the swing keeps its timing and shape, only bigger or smaller.
-        - "smooth": each value moves `amount` (0..1) of the way onto a smooth periodic curve
-          through the motion (its first SMOOTH_HARMONICS harmonics), removing spikes.
+        tool's "scale keys" over the whole cycle (kind "scale", the only kind): each value moves
+        away from (amount > 1) or toward (< 1) its average over the cycle; the swing keeps its
+        timing and shape, only bigger or smaller.
 
         Computed from `start` (the motion when a slider drag began), so a drag never
         accumulates. Joints are clamped to their limits. Planted feet stay pinned where they
@@ -985,18 +1023,6 @@ class GaitEditor:
 
             def target(k):
                 return (mj + amount * (k.joints - mj), mp + amount * (k.pelvis - mp))
-        elif kind == "smooth":
-            H = SMOOTH_HARMONICS
-            cj, cp = np.fft.rfft(J, axis=0)[:H + 1] / n, np.fft.rfft(Pv, axis=0)[:H + 1] / n
-            h = np.arange(H + 1)
-            w = np.where(h == 0, 1.0, 2.0)
-
-            def curve(c, phase):
-                return np.real((c * (w * np.exp(2j * np.pi * h * phase))[:, None]).sum(0))
-
-            def target(k):
-                fj, fp = curve(cj, k.phase), curve(cp, k.phase)
-                return (k.joints + amount * (fj - k.joints), k.pelvis + amount * (fp - k.pelvis))
         else:
             raise ValueError(kind)
         jm, pm = np.asarray(joint_mask, bool), np.asarray(pelvis_mask, bool)
@@ -1016,6 +1042,169 @@ class GaitEditor:
                     for side, ph in self._pinned_sides(a.timing, k.phase):
                         q, _ = self._plant(a.timing, ph, q, q_ref, [side])
                     k.pelvis, k.joints = self.robot.pose_from_qpos(q)
+
+    # -- style: whole-motion controls (the Style panel) ----------------------------------------
+
+    def _swing_weight(self, timing: Timing, phase: float, side: str) -> float:
+        """0 while `side` is planted, rising to 1 mid-swing (sin over the swing)."""
+        u = (phase - G.foot_offset(side)) % 1.0
+        lo = timing.liftoff
+        if u < lo or G.contact_state(timing, phase % 1.0, side).in_contact:
+            return 0.0
+        return float(np.sin(np.pi * (u - lo) / (1.0 - lo)))
+
+    def _pin_feet(self, timing: Timing, phase: float, q: np.ndarray, q_ref: np.ndarray
+                  ) -> np.ndarray:
+        """Every foot back where it was in q_ref: planted feet on their spots, swinging feet
+        at their place in the air (the legs follow the body)."""
+        pinned = dict(self._pinned_sides(timing, phase))
+        d = self.robot.fk(q_ref, self._data)
+        ref = {s: (d.site_xpos[self.robot.model.site(f"{s}_sole").id].copy(),
+                   self._foot_world(q_ref, s)[1].copy()) for s in SIDES if s not in pinned}
+        for s in SIDES:
+            if s in pinned:
+                q, _ = self._plant(timing, pinned[s], q, q_ref, [s])
+            else:
+                q = self.ik.solve_foot(q, s, "sole", ref[s][0], ref[s][1], iters=100).qpos
+        return q
+
+    # Each Style value is a measure of the poses that its control changes exactly, so a
+    # slider shows the motion's real value and dragging it from v0 to v moves it by v - v0.
+
+    def _swing_weights(self, a: Anchor) -> list[dict[str, float]]:
+        return [{s: self._swing_weight(a.timing, k.phase, s) for s in SIDES}
+                for k in a.keyframes]
+
+    def style_values(self, name: str) -> dict[str, float]:
+        """The Style panel's values (display units: cm, °, s)."""
+        return self._style_values(self.anchor(name))
+
+    def _style_values(self, a: Anchor) -> dict[str, float]:
+        J = JOINT_INDEX
+        P = np.array([k.pelvis for k in a.keyframes])
+        Q = np.array([k.joints for k in a.keyframes])
+        W = self._swing_weights(a)
+        deg = np.degrees
+
+        def swing_avg(fn) -> float:  # least-squares amount of a swing-weighted offset
+            num = sum(w[s] * fn(q, s) for q, w in zip(Q, W) for s in SIDES)
+            den = sum(w[s] ** 2 for w in W for s in SIDES)
+            return float(num / den) if den > 1e-9 else 0.0
+
+        return {
+            "height": float(P[:, 2].mean() * 100),
+            "lean": float(deg(Q[:, J["waist_pitch_joint"]].mean())),
+            "knee_lift": float(deg(swing_avg(lambda q, s: -q[J[f"{s}_hip_pitch_joint"]]))),
+            "heel_kick": float(deg(swing_avg(lambda q, s: q[J[f"{s}_knee_joint"]]
+                                             + q[J[f"{s}_hip_pitch_joint"]]))),
+            "arms": float(deg(max(np.ptp(Q[:, J[f"{s}_shoulder_pitch_joint"]]) for s in SIDES))),
+            "elbows": float(deg(Q[:, [J["left_elbow_joint"], J["right_elbow_joint"]]].mean())),
+            "bounce": float(np.ptp(P[:, 2]) * 100),
+            "sway": float(np.ptp(P[:, 1]) * 100),
+            "step_length": float(a.speed / a.cadence / 2 * 100),
+            "step_time": float(1.0 / (2.0 * a.cadence)),
+        }
+
+    def set_style(self, name: str, key: str, value: float, start: Anchor | None = None) -> None:
+        """Set Style value `key` (display units) for motion `name`, changing every pose (the
+        right step mirrors), computed from `start` (the motion when a slider drag began) so a
+        drag never accumulates. Feet are held where they were (crouch, step length move the
+        legs under the body). Step time sets the cadence."""
+        if key not in STYLE_KEYS:
+            raise ValueError(key)
+        a0 = copy.deepcopy(start if start is not None else self.anchor(name))
+        a0.keyframes.sort(key=lambda k: k.phase)
+        v0 = self._style_values(a0)[key]
+        J = JOINT_INDEX
+        if key == "step_time":
+            return self._restore_then(name, a0, lambda a: setattr(
+                a, "cadence", round(float(np.clip(1.0 / (2.0 * value), 0.2, 2.5)), 4)))
+        if key in ("arms", "bounce", "sway"):
+            if v0 < 1e-3:
+                raise EditError(f"there is no {STYLE_KEYS[key].lower()} to scale yet")
+            jm, pm = np.zeros(len(J), bool), np.zeros(6, bool)
+            if key == "arms":
+                jm[[J["left_shoulder_pitch_joint"], J["right_shoulder_pitch_joint"]]] = True
+            elif key == "bounce":
+                pm[2] = True
+            else:
+                pm[[1, 3]] = True  # sideways shift and roll
+            return self.reshape(name, "scale", max(value, 0.0) / v0, jm, pm, start=a0)
+        if key == "step_length":
+            if v0 < 0.5:
+                raise EditError("these steps have no length to scale (they step in place)")
+            return self._restore_then(name, a0, lambda a: self._scale_steps(a, value / v0))
+        d = value - v0
+        step = d / 100 if key == "height" else np.radians(d)
+
+        def offsets(a: Anchor) -> None:
+            W = self._swing_weights(a)
+            for k, w in zip(a.keyframes, W):
+                q_ref = self.robot.qpos_from_pose(k.pelvis, k.joints)
+                joints, pelvis = k.joints.copy(), k.pelvis.copy()
+                if key == "height":
+                    pelvis[2] += step
+                elif key == "lean":
+                    joints[J["waist_pitch_joint"]] += step
+                elif key == "elbows":
+                    for s in SIDES:
+                        joints[J[f"{s}_elbow_joint"]] += step
+                else:  # knee_lift / heel_kick: the swinging leg, most at mid-swing
+                    for s in SIDES:
+                        if key == "knee_lift":
+                            joints[J[f"{s}_hip_pitch_joint"]] -= step * w[s]
+                        joints[J[f"{s}_knee_joint"]] += step * w[s]
+                joints = np.clip(joints, *self.robot.soft_range.T)
+                k.joints, k.pelvis, k.follows = joints, pelvis, False
+                if key == "height" and self.auto_plant:
+                    q = self._pin_feet(a.timing, k.phase,
+                                       self.robot.qpos_from_pose(pelvis, joints), q_ref)
+                    k.pelvis, k.joints = self.robot.pose_from_qpos(q)
+        self._restore_then(name, a0, offsets)
+
+    def _restore_then(self, name: str, start: Anchor, fn) -> None:
+        """One edit: the motion's poses and cadence back to `start`, then fn(anchor)."""
+        with self._edit(name):
+            a = self.anchor(name)
+            if len(a.keyframes) != len(start.keyframes):
+                raise EditError("the poses changed during the drag")
+            a.keyframes = [k.copy() for k in start.keyframes]
+            a.cadence = start.cadence
+            fn(a)
+
+    def _scale_steps(self, a: Anchor, f: float) -> None:
+        """Longer (f > 1) or shorter steps: every foot moves fore-aft relative to the pelvis
+        by f (height, heading and tilt kept), the legs re-solved to reach it."""
+        worst = 0.0
+        for k in a.keyframes:
+            q = self.robot.qpos_from_pose(k.pelvis, k.joints)
+            d = self.robot.fk(q, self._data)
+            px = q[0]
+            targets = {}
+            for s in SIDES:
+                pos = d.site_xpos[self.robot.model.site(f"{s}_sole").id].copy()
+                pos[0] = px + f * (pos[0] - px)
+                targets[s] = (pos, self._foot_world(q, s)[1].copy())
+            for s in SIDES:
+                res = self.ik.solve_foot(q, s, "sole", *targets[s], iters=150)
+                q, worst = res.qpos, max(worst, res.pos_err)
+            k.pelvis, k.joints = self.robot.pose_from_qpos(q)
+            k.follows = False
+        if worst > 0.01:
+            raise EditError("the legs can't reach steps that long (lower the body first: "
+                            "Height)")
+
+    def set_cadence_auto(self, name: str, cadence: float) -> None:
+        """Auto step time: change the cadence without an undo step (it follows the poses and
+        the joint speed limit, like the speed does)."""
+        with self.lock:
+            a = self.anchor(name)
+            a.cadence = round(float(np.clip(cadence, 0.2, 2.5)), 4)
+            self._match_speed(a)
+            self._sort_anchors()
+            self.dirty = True
+            self.version[name] = self.version.get(name, 0) + 1
+            self.gait_version += 1
 
     def reset_motion(self, name: str) -> None:
         """Replace this motion's poses, timing and cadence with the default walk's (one undo

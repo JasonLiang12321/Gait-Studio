@@ -10,15 +10,12 @@ Second tab "② Timing & steps": once the poses are done, set steps per minute, 
 foot stays down and the heel-toe roll; edits preview the loop walking. A motion's speed is not
 set: it is the speed its steps walk at (how fast the planted feet move back x cadence).
 
-Side panel: your motion (one walking motion; a file with several edits the one nearest
-0.7 m/s) and the speed it walks at, which comes from its steps. "Watch at" plays it at any
-speed from 0 (standing still, or stepping in place) up to its top speed (where a joint would
-pass the max joint speed or the legs can't reach): other speeds are generated from it in the
-same style (see engine.retarget_signals). "Start over" from the default walk or from
-standing. "⚙ Make feasible" re-times the poses for a max joint speed (see feasible.py). Then the
-selected pose and the selected part's joint angles. Playback shows the poses as authored with
-the pelvis carried at the speed; floor stripes move with the ground, so a planted foot that
-slides is visible (and reported).
+Side panel: Style sliders (height, lean, knee lift, heel kick, arms, elbows, bounce, sway,
+step length, step time) that show the motion's values and change every pose at once; your
+motion and the speed it walks at (step length / step time). "Watch at" plays it slower, down
+to standing still at 0: shorter and slower steps in the same ratio, the style in full down to
+STAND_RAMP, then fading into standing (see engine.motion_at_speed). Playback locks planted feet
+to the ground (or plays the poses as posed, with slides reported).
 
 Click a body part to select it: it lights up orange and a ring appears on each of its joints
 (all sharing the part's centre, each across its joint's axis). Grab a ring and circle the
@@ -52,14 +49,14 @@ from mjviser import ViserMujocoScene
 
 from gait_studio import gait as G
 from gait_studio.defaults import DEFAULT_PATH
-from gait_studio.editor import EditError, GaitEditor
-from gait_studio.engine import (HARSH_ACC, MIN_STRIDE_SPEED, Trajectory, anchor_trajectory,
-                                harshness)
+from gait_studio.editor import FRAME_SNAP, EditError, GaitEditor
+from gait_studio.engine import (HARSH_ACC, IK_WARN, MIN_STRIDE_SPEED, STAND_RAMP,
+                                Trajectory, anchor_trajectory, harshness)
 from gait_studio.g1 import (GROUP_OF_JOINT, JOINT_GROUPS, JOINT_INDEX, JOINT_NAMES,
-                            PELVIS_FIELDS, SIDES)
+                            SIDES)
 from gait_studio.ik import LimbIK
 from gait_studio.robot import Robot
-from gait_studio.viz import RobotSkin
+from gait_studio.viz import RobotSkin, RobotStrip
 
 CONTACT_COLOR = (60, 200, 90)
 PATH_STANCE_COLOR = (60, 200, 90)
@@ -67,6 +64,9 @@ PATH_SWING_COLOR = {"left": (230, 90, 90), "right": (90, 120, 230)}
 FPS = 60.0
 BAR_FPS = 15.0  # phase-bar redraw rate while playing
 GROUP_IDLE_S = 1.0  # slider edits closer than this form one undo step
+STYLE_IDLE_S = 2.5  # (Style sliders: their updates can arrive in bursts while solving)
+QUIET_S = 0.3  # the motion is solved again once a slider has been still this long
+BUSY_HTML = ("<div class='gs-busy'><span class='gs-spin'></span>Updating the motion…</div>")
 # One ring per joint, lying across its axis. A part's rings share one centre, like the rotate
 # gizmo of Blender / three.js: the point its joint axes pass closest to (the part's virtual
 # ball joint; every G1 axis passes within 2.5 cm of it). Radius by part, m.
@@ -87,6 +87,38 @@ WALK_SPEED = 0.7  # m/s: with several motions in a file, the one nearest this is
 HARSH_SHOW = 0.6  # harshness (1 = at the max joint speed or HARSH_ACC) shown in the bar
 STRIPE_SPACING = 0.25  # m between the floor stripes that move with the ground
 STRIPE_COLOR = (95, 110, 140)
+# Filmstrip: the left step's poses at N even times, in a row behind the robot.
+FRAMES_DEFAULT = 8
+STRIP_Y = 1.3  # m: the row's distance behind the robot
+STRIP_SPACING = 0.65  # m between frames
+STRIP_LABEL_Z = 1.45  # m: frame labels float above the heads
+FRAME_COLOR = (180, 185, 200)  # in-between: interpolated
+FRAME_KEY_COLOR = (110, 160, 255)  # on a key pose (Contact, Down, Passing, Up)
+FRAME_POSE_COLOR = (60, 190, 110)  # added to the timestep: a pose of its own
+FRAME_SELECTED_COLOR = (250, 200, 40)  # selected, waiting for "Add to timestep"
+FRAME_OPACITY, FRAME_CURRENT_OPACITY = 0.55, 0.8
+ONION_COLORS = {"prev": (80, 130, 255), "next": (70, 200, 120)}  # onion skin ghosts
+ONION_OPACITY = 0.22
+# The Style panel's sliders: (key, label, min, max, step, what it does). Each shows the
+# motion's value (GaitEditor.style_values); dragging changes every pose (set_style).
+STYLE_SLIDERS = (
+    ("height", "Height (cm)", 45.0, 85.0, 0.5, "Pelvis height: lower crouches (the legs bend, "
+     "the feet stay put)."),
+    ("lean", "Lean (°)", -20.0, 35.0, 0.5, "Torso lean at the waist: + forward, − back."),
+    ("knee_lift", "Knee lift (°)", -20.0, 110.0, 1.0, "How high the swinging thigh lifts "
+     "(high knees); the shin keeps its angle."),
+    ("heel_kick", "Heel kick (°)", -30.0, 140.0, 1.0, "How far the swinging knee folds the "
+     "heel back (butt kicks)."),
+    ("arms", "Arm swing (°)", 0.0, 170.0, 1.0, "How far the arms swing fore and aft."),
+    ("elbows", "Elbows (°)", -10.0, 125.0, 1.0, "Elbow bend."),
+    ("bounce", "Bounce (cm)", 0.0, 15.0, 0.1, "Up-and-down of the body over a step."),
+    ("sway", "Sway (cm)", 0.0, 15.0, 0.1, "Side-to-side of the body over a step."),
+    ("step_length", "Step length (cm)", 5.0, 70.0, 0.5, "How far each step goes (the speed "
+     "follows: length / time)."),
+    ("step_time", "Step time (s)", 0.25, 1.0, 0.01, "How long each step takes (the speed "
+     "follows). With Auto step time on, it is lengthened when a joint would pass the max joint "
+     "speed, and comes back when it can."),
+)
 POSE_TITLES = {"contact": "Contact", "down": "Down", "passing": "Passing", "up": "Up"}
 TRANSPORT = ("◀ Prev", "▶ Play", "Next ▶", "+ In-between", "✕ Delete")
 TRANSPORT_PLAYING = ("◀ Prev", "⏸ Pause", "Next ▶", "+ In-between", "✕ Delete")
@@ -112,6 +144,20 @@ PELVIS_EDIT = {
 # Ctrl/Cmd + C / V / Z / Y click the matching phase-bar button. viser renders GUI HTML with
 # innerHTML (scripts don't run), so the listener is installed from an <img onerror>.
 _KEYS_JS = """
+if (!window.__gsLayout) {
+  // The side panel is docked as a right column; the phase bar spans the rest of the bottom
+  // edge, ending where the column starts (so it never covers the panel).
+  window.__gsLayout = setInterval(function () {
+    var bar = document.querySelector('.gs-bar');
+    var win = bar && bar.closest('[data-floating-window]');
+    if (!win) return;
+    var col = document.querySelector('[data-dock-region=right]');
+    var right = col ? Math.max(0, window.innerWidth - col.getBoundingClientRect().left) : 0;
+    var want = right + 'px';
+    if (win.style.getPropertyValue('right') !== want)
+      win.style.setProperty('right', want, 'important');
+  }, 250);
+}
 if (!window.__gsKeys) {
   window.__gsKeys = true;
   document.addEventListener('keydown', function (e) {
@@ -332,11 +378,16 @@ def _ui_css(scale: float) -> str:
         "<style>"
         "[data-floating-window]:has(.gs-main){"
         f"transform:scale({scale});transform-origin:top right;}}"
-        f"{bar}{{left:0!important;right:0!important;bottom:0!important;top:auto!important;"
+        f"{bar}{{left:0!important;bottom:0!important;top:auto!important;"
         "width:auto!important;max-width:none!important;border-radius:0!important}"
         f"{bar} button{{min-height:40px;font-size:16px}}"
         f"{bar} label,{bar} p,{bar} input{{font-size:15px}}"
         ".gs-warn{color:#d9480f;font-weight:600;margin:2px 0}"
+        ".gs-busy{color:#1c7ed6;font-weight:600;margin:2px 0;font-size:14px}"
+        ".gs-spin{display:inline-block;width:12px;height:12px;margin-right:7px;"
+        "border:2px solid #1c7ed6;border-right-color:transparent;border-radius:50%;"
+        "vertical-align:-1px;animation:gs-rot .8s linear infinite}"
+        "@keyframes gs-rot{to{transform:rotate(360deg)}}"
         ".gs-err{color:#c92a2a;margin:2px 0}.gs-ok{color:#2b8a3e;margin:2px 0}"
         ".gs-tl{position:relative;height:96px;margin:6px 4px 2px 4px;font-size:14px;"
         "font-family:sans-serif;user-select:none}"
@@ -477,12 +528,16 @@ def timeline_html(cycle: list[G.CycleKeyframe], timing: G.Timing, index: int | N
 class App:
     def __init__(self, gait_path: str | Path = DEFAULT_PATH, port: int = 8080,
                  robot: Robot | None = None, host: str = "0.0.0.0", ui_scale: float = 1.2,
-                 start_thread: bool = True):
+                 start_thread: bool = True, filmstrip: bool = True, lock_feet: bool = True):
         self.robot = robot or Robot.load()
         self.ik = LimbIK(self.robot)
         self.editor = GaitEditor.open(self.robot, gait_path, self.ik)
+        self._filmstrip_default = filmstrip
+        self.editor.lock_feet = lock_feet
         self.server = viser.ViserServer(host=host, port=port, verbose=False)
         self.server.gui.configure_theme(control_width="large")
+        self.server.gui.main_panel.dock_right()  # a full-height column: always open, never
+        self.server.gui.main_panel.expand()      # under the phase bar (see _KEYS_JS)
         self.server.gui.add_html(_ui_css(ui_scale))
         # Ring drags arrive through this hidden box; ring outlines go out through gui_rings.
         self.gui_io = self.server.gui.add_text("gs-io", initial_value="gs-io 0")
@@ -522,6 +577,23 @@ class App:
                                     inflate=1.06)
         for skin in (self.highlight, self.limit_skin):
             skin.show_bodies(set())
+        self.strip = RobotStrip(self.server, self.robot, "filmstrip")
+        self.onion = {w: RobotSkin(self.server, self.robot, f"onion_{w}", c, ONION_OPACITY)
+                      for w, c in ONION_COLORS.items()}
+        for skin in self.onion.values():
+            skin.visible = False
+        self._onion_drawn: tuple | None = None  # what the onion skins show
+        self._strip_labels: list[viser.LabelHandle] = []
+        self._strip_phases = np.zeros(0)  # phase of each frame (left step)
+        self._strip_poses: list[int | None] = []  # the pose each frame sits on (left step)
+        self._strip_current: int | None = None  # the frame drawn orange (the shown moment)
+        self.frame_selection: set[int] = set()  # frames picked for "Add to timestep"
+        self._strip_qpos = np.zeros((0, self.robot.model.nq))  # frames, moved into the row
+        # The orange frame is a separate skin moved onto it: re-colouring the batched strip
+        # makes the browser rebuild it (4 fps playback); moving one robot's meshes is cheap.
+        self.strip_marker = RobotSkin(self.server, self.robot, "filmstrip_current",
+                                      HIGHLIGHT_COLOR, FRAME_CURRENT_OPACITY, inflate=1.03)
+        self.strip_marker.visible = False
         m = self.robot.model
         self._joint_body = np.array([m.jnt_bodyid[m.joint(n).id] for n in JOINT_NAMES])
 
@@ -544,7 +616,8 @@ class App:
         self._ring_cam: ViewCam | None = None  # camera the ring outlines were projected for
         self._ring_seq = 0
         self._group_start: np.ndarray | None = None  # pose when a slider undo group opened
-        self._reshape: tuple[str, G.Anchor] | None = None  # (kind, motion) of a Swing/Smooth drag
+        self._style_drag: tuple[str, G.Anchor] | None = None  # (key, motion) of a Style drag
+        self._wanted_cadence: dict[str, float] = {}  # step time you set (Auto step time)
         self._harsh_spans: list = []  # the phase bar's red strip
         self.clipboard: tuple[np.ndarray, np.ndarray, str] | None = None  # pelvis, joints, from
         self._dragging: str | None = None
@@ -558,12 +631,11 @@ class App:
         self._build_bar()
         self._build_handles()
         self._build_picking()
-        self.editor.top_speed(self.anchor_name, self.gui_max_vel.value)  # slider end, ~0.5 s
         self.set_anchor(self.anchor_name)
         if self.editor.notes:
             self.message("Opened with fixes: " + "; ".join(self.editor.notes), "warn")
-        self.server.initial_camera.position = (1.6, -2.2, 1.2)
-        self.server.initial_camera.look_at = (0.0, 0.0, 0.35)  # robot above the phase bar
+        self.server.initial_camera.position = (1.2, -4.4, 1.8)
+        self.server.initial_camera.look_at = (0.5, 0.5, 0.45)  # robot and filmstrip
 
         self._stop = threading.Event()
         self._solve_wanted = threading.Event()
@@ -591,13 +663,12 @@ class App:
         interpolated motion while watching a speed between the authored ones."""
         if self.view_speed is not None:
             return self.editor.motion_at_speed(self.anchor_name, self.view_speed,
-                                               stand_still=self.gui_stand.value)
+)
         tr, _ = self.editor.latest_trajectory(self.anchor_name)
         return tr if tr is not None else self.editor.trajectory(self.anchor_name)
 
     def solve_now(self) -> Trajectory:
         tr = self.editor.trajectory(self.anchor_name)
-        self.editor.top_speed(self.anchor_name, self.gui_max_vel.value)
         self._on_traj_ready()
         return tr
 
@@ -624,54 +695,62 @@ class App:
 
     def _build_gui(self) -> None:
         gui = self.server.gui
+        self.gui_busy = gui.add_html("")  # spinner while the motion is being solved again
+        self.gui_msg = gui.add_html("")  # feedback on the last action, on top
+        with gui.add_folder("Style", expand_by_default=True):
+            self.gui_preset = gui.add_dropdown(
+                "Start from", self.preset_names(), initial_value=self.preset_names()[0],
+                hint="Open a saved walk (gaits/*.yaml) to start from; then shape it with the "
+                     "sliders below and save it under a new name (File).")
+            self.gui_style = {}
+            for key, label, lo, hi, step, hint in STYLE_SLIDERS:
+                self.gui_style[key] = gui.add_slider(
+                    label, min=lo, max=hi, step=step, initial_value=lo,
+                    hint=hint + " Changes every pose at once; one drag is one undo step.")
+            self.gui_auto_tempo = gui.add_checkbox(
+                "Auto step time", initial_value=True,
+                hint="Keep every joint under the max joint speed by taking each step just a "
+                     "little longer when needed (and back to your step time when it can).")
+            self.gui_tempo_note = gui.add_markdown("")
         with gui.add_folder("Gait", expand_by_default=True):
             self.gui_motion = gui.add_markdown("")
             self.gui_watch = gui.add_slider(
                 "Watch at (m/s)", min=0.0, max=1.0, step=0.01, initial_value=self.anchor.speed,
-                hint="Play your motion at any speed. Other speeds are generated from it: same "
-                     "style, longer or shorter steps (read-only). The slider ends at the top "
-                     "speed: beyond it the legs can't reach the longer steps.")
-            self.gui_stand = gui.add_checkbox(
-                "Stand still at 0 m/s", initial_value=True,
-                hint="At 0 m/s the robot stands; slow speeds fade from standing into steps. "
-                     "Off: it steps in place.")
+                hint="Play your motion slower, down to standing still at 0 (read-only): "
+                     "generated from it with shorter and slower steps, your style in full down "
+                     "to 0.3 m/s, then fading into standing. It ends at your motion's speed.")
             self.gui_start = gui.add_button_group("Start over", ("↺ Default walk",
                                                                   "✚ Standing"))
+            self.gui_lock = gui.add_checkbox(
+                "Lock planted feet", initial_value=self.editor.lock_feet,
+                hint="Playback keeps each planted foot fixed on the ground (the legs bend to "
+                     "follow the body), so feet never slide whatever you change. Off: the "
+                     "poses play exactly as posed and slides are reported.")
             self.gui_max_vel = gui.add_number(
                 "Max joint speed (rad/s)", initial_value=10.0, min=0.5, max=50.0, step=0.5,
                 hint="The G1's motors allow 20-37 rad/s; a margin under that is easier to "
                      "track.")
-            self.gui_feasible = gui.add_button(
-                "⚙ Make feasible", hint=(
-                    "Keeps every pose and moves them in time (and the foot-down time) so the "
-                    "joints move least and the feet don't slide more; then lowers the steps "
-                    "per minute just enough that no joint exceeds the max speed. One undo "
-                    "step."))
             self.gui_warn = gui.add_html("")
 
-        with gui.add_folder("Pose", expand_by_default=True):
-            self.gui_pose = gui.add_markdown("")
-            self.gui_sel = gui.add_markdown("")
-            self.gui_vals = [gui.add_slider(f"v{i}", min=-180.0, max=180.0, step=0.5,
-                                            initial_value=0.0, visible=False)
-                             for i in range(MAX_SLIDERS)]
-            # Whole-cycle tools (animation tools' "scale keys" / "smooth keys"): they change the
-            # selected parts (everything when nothing is selected) in every pose at once.
-            self.gui_swing = gui.add_slider(
-                "Swing size (%)", min=0, max=300, step=5, initial_value=100,
-                hint="Scale the selected parts' motion in every pose at once (their swing keeps "
-                     "its timing and shape, only bigger or smaller). Planted feet stay put. "
-                     "Nothing selected: the whole body.")
-            self.gui_smooth = gui.add_slider(
-                "Smooth (%)", min=0, max=100, step=5, initial_value=0,
-                hint="Pull the selected parts onto a smooth curve through the cycle: removes "
-                     "jerks and spikes (red in the phase bar). Nothing selected: the whole "
-                     "body.")
-            self.gui_ib_phase = gui.add_number(
-                "Pose at φ", initial_value=0.0, min=0.0, max=0.499, step=0.005, visible=False,
-                hint="Where this pose sits in the step. You can also drag its marker in the "
-                     "phase bar.")
-            self.gui_msg = gui.add_html("")
+        with gui.add_folder("Ghosts", expand_by_default=True):
+            self.gui_strip = gui.add_checkbox(
+                "Show filmstrip", initial_value=self._filmstrip_default,
+                hint="The left step (the one you edit; the right step mirrors it) as a row of "
+                     "frames behind the robot at even times, like an animator's in-betweens "
+                     "laid side by side. Blue: a key pose, green: a pose you added (click to "
+                     "edit), grey: interpolated (click to select, then Add to timestep).")
+            self.gui_frames = gui.add_slider(
+                "Frames", min=2, max=24, step=1, initial_value=FRAMES_DEFAULT,
+                hint="How many even time steps the left step is split into.")
+            self.gui_add_frames = gui.add_button(
+                "＋ Add to timestep", hint=(
+                    "Make the selected frames (click a frame; Shift+click for several) poses "
+                    "of their own, fixed at their time, posed as the motion passes through "
+                    "them. Everything else stays an in-between interpolation. One undo step."))
+            self.gui_onion = gui.add_checkbox(
+                "Onion skin", initial_value=False,
+                hint="Overlay the previous pose (blue) and the next pose (green) on the robot "
+                     "you edit.")
 
         with gui.add_folder("File", expand_by_default=False):
             self.gui_file = gui.add_markdown("")
@@ -686,6 +765,8 @@ class App:
         # and how far the robot steps.
         with self.bar.add_tab("① Poses", viser.Icon.TIMELINE):
             gui.add_html("<span class='gs-bar'></span>")
+            self.gui_busy_bar = gui.add_html("")
+            self.gui_pose = gui.add_markdown("")  # what is shown: which pose, which feet down
             self.gui_timeline = gui.add_html("")
             self.gui_poses = gui.add_button_group("Pose", ("Contact",))
             self.gui_transport = gui.add_button_group("Play", TRANSPORT)
@@ -714,10 +795,7 @@ class App:
             return cb
 
         self.gui_watch.on_update(guarded(lambda: self.watch(self.gui_watch.value)))
-        self.gui_stand.on_update(guarded(lambda: self.watch(self.gui_watch.value)
-                                         if self.view_speed is not None else None))
 
-        self.gui_feasible.on_click(lambda _: self.make_feasible(self.gui_max_vel.value))
 
         @self.gui_max_vel.on_update
         def _(_) -> None:  # a new limit moves the top speed
@@ -771,7 +849,9 @@ class App:
 
         name = lambda: self.anchor_name  # noqa: E731
         timing_edits = (
-            ("steps", self.gui_steps, lambda v: self.editor.set_motion(name(), cadence=v / 120)),
+            ("steps", self.gui_steps, lambda v: (
+                self.editor.set_motion(name(), cadence=v / 120),
+                self._wanted_cadence.__setitem__(name(), v / 120))),
             ("ground", self.gui_ground,
              lambda v: self.editor.set_ground_time(name(), v / 100.0)),
             ("roll", self.gui_roll, lambda v: self.editor.set_roll(name(), v / 100.0)),
@@ -783,11 +863,15 @@ class App:
             lambda: self.editor.revert_timing(self.anchor_name)))
         self.gui_phase.on_update(guarded(lambda: None if self.playing
                                          else self.seek(self.gui_phase.value)))
-        for i, sl in enumerate(self.gui_vals):
-            sl.on_update(guarded(lambda i=i, sl=sl: self.set_value(i, sl.value)))
-        self.gui_ib_phase.on_update(guarded(lambda: self.move_pose(self.gui_ib_phase.value)))
-        self.gui_swing.on_update(guarded(lambda: self.reshape("scale", self.gui_swing.value)))
-        self.gui_smooth.on_update(guarded(lambda: self.reshape("smooth", self.gui_smooth.value)))
+        self.gui_strip.on_update(guarded(self.set_filmstrip))
+        self.gui_frames.on_update(guarded(self.set_filmstrip))
+        self.gui_onion.on_update(guarded(lambda: self._render()))
+        self.gui_add_frames.on_click(lambda _: self.add_selected_frames())
+        self.gui_preset.on_update(guarded(lambda: self.open_preset(self.gui_preset.value)))
+        for key, h in self.gui_style.items():
+            h.on_update(guarded(lambda key=key, h=h: self.set_style(key, h.value)))
+        self.gui_auto_tempo.on_update(guarded(self.set_auto_tempo))
+        self.gui_lock.on_update(guarded(lambda: self.set_lock_feet(self.gui_lock.value)))
 
         @self.gui_file_ops.on_click
         def _(_) -> None:
@@ -894,13 +978,18 @@ class App:
 
     def click_ray(self, origin: np.ndarray, direction: np.ndarray,
                   add: bool = False) -> str | None:
-        """Select the part hit by this ray (None: missed, which clears unless `add`)."""
+        """Select the part hit by this ray (None: missed, which clears unless `add`). A ray
+        that hits a filmstrip frame first picks that frame."""
         with self._lock:
             groups = np.zeros(6, np.uint8)
             groups[VISUAL_GROUP] = 1
             geom = np.array([-1], np.int32)
             dist = mujoco.mj_ray(self.robot.model, self.data, np.asarray(origin, float),
                                  np.asarray(direction, float), groups, 0, -1, geom)
+            frame = self.strip.pick(origin, direction) if len(self.strip) else None
+            if frame is not None and (dist < 0 or geom[0] < 0 or frame[1] < dist):
+                self.pick_frame(frame[0], add=add)
+                return f"frame {frame[0]}"
             if dist < 0 or geom[0] < 0:
                 if not add:
                     self.select(None)
@@ -1272,18 +1361,28 @@ class App:
 
     # -- editing -------------------------------------------------------------------------------
 
+    def _quiet(self) -> bool:
+        """True unless a slider moved in the last QUIET_S (solving waits for that)."""
+        return self._group is None or time.monotonic() - self._group[1] >= QUIET_S
+
+    def set_busy(self, on: bool) -> None:
+        html = BUSY_HTML if on else ""
+        for h in (self.gui_busy, self.gui_busy_bar):
+            if h.content != html:
+                h.content = html
+
+    def _group_idle(self) -> float:
+        g = self._group[0] if self._group else ""
+        return STYLE_IDLE_S if g.startswith("style:") else GROUP_IDLE_S
+
     def _close_group(self) -> None:
         ended = self._group[0] if self._group is not None else ""
         if self._group is not None:
             self.editor.end_drag()
             self._group = None
-        if ended.startswith("reshape:"):  # a Swing / Smooth drag ended: back to neutral
-            self._reshape = None
-            self._syncing, was = True, self._syncing
-            try:
-                self.gui_swing.value, self.gui_smooth.value = 100, 0
-            finally:
-                self._syncing = was
+        if ended.startswith("style:"):
+            self._style_drag = None
+            self._solve_wanted.set()  # (Auto step time waits for the drag to end)
 
     def _edit(self, fn, *, group: str | None = None, record: bool = True,
               rerender_handles: bool = True):
@@ -1292,7 +1391,7 @@ class App:
             if group is not None:  # slider: coalesce rapid updates into one undo step
                 now = time.monotonic()
                 if self._group is None or self._group[0] != group or \
-                        now - self._group[1] > GROUP_IDLE_S:
+                        now - self._group[1] > self._group_idle():
                     self._close_group()
                     self.editor.begin_drag()
                     self._group_start = self.editor.keyframe_qpos(self.anchor_name,
@@ -1314,12 +1413,16 @@ class App:
 
     def _after_edit(self, rerender_handles: bool = True) -> None:
         self._ensure_anchor()
+        self.view_speed = None  # an edit shows your own motion (not a watched speed)
+        self.set_busy(True)
         self.cycle = G.full_cycle(self.anchor, self.robot.mirror_pose)
         self.index = min(self.index, len(self.cycle) - 1)
         if self.view == "keyframe":
             self.phase = self.current.phase
         self._solve_wanted.set()
         self._render(update_handles=rerender_handles)
+        if self.playing:  # (_render leaves the panel alone while playing)
+            self._sync_gui()
 
     def set_value(self, i: int, shown: float) -> None:
         """Slider i of the selection: a joint angle (°) or a pelvis offset (cm / °)."""
@@ -1355,23 +1458,80 @@ class App:
                          "order: each starts as a copy of the one before (dashed in the bar). "
                          "Slide warnings are expected until the feet step.")
 
-    def reshape(self, kind: str, percent: float) -> None:
-        """Swing size / Smooth slider: change the selected parts in every pose, measured from
-        the motion when the drag began (one undo step; the slider resets when it ends)."""
+    def set_style(self, key: str, value: float) -> None:
+        """A Style slider: set that value on every pose, measured from the motion when the
+        drag began (one undo step)."""
         name = self.anchor_name
-        pm, jm, what = self.selection_masks()
+        label = next(lbl for k, lbl, *_ in STYLE_SLIDERS if k == key)
 
         def fn():
-            if self._reshape is None or self._reshape[0] != kind:
-                self._reshape = (kind, copy.deepcopy(self.anchor))
-            self.editor.reshape(name, kind, percent / 100.0, jm, pm, start=self._reshape[1])
+            if self._style_drag is None or self._style_drag[0] != key:
+                self._style_drag = (key, copy.deepcopy(self.anchor))
+            self.editor.set_style(name, key, value, start=self._style_drag[1])
 
-        self._edit(fn, group=f"reshape:{kind}")
+        self._edit(fn, group=f"style:{key}", rerender_handles=False)
         if self.last_edit_ok:
-            what = "the whole body" if what == "pose" else what
-            self.message(f"{'Swing size' if kind == 'scale' else 'Smooth'} {percent:.0f}% on "
-                         f"{what}, in every pose (both sides: the right step mirrors). Planted "
-                         "feet stay put.")
+            if key == "step_time":
+                self._wanted_cadence[name] = self.anchor.cadence
+            self.message(f"{label.split(' (')[0]}: {value:g} {label.split('(')[-1][:-1]}, in "
+                         "every pose (the right step mirrors).")
+
+    def set_auto_tempo(self) -> None:
+        with self._lock:
+            name = self.anchor_name
+            want = self._wanted_cadence.get(name, self.anchor.cadence)
+            if not self.gui_auto_tempo.value and abs(want - self.anchor.cadence) > 1e-4:
+                self.editor.set_cadence_auto(name, want)  # back to the step time you set
+            self._solve_wanted.set()
+            self._render()
+
+    def _auto_tempo(self, tr: Trajectory) -> None:
+        """Auto step time: the cadence the poses can take without a joint passing the max
+        joint speed, up to the one you set."""
+        name, a = self.anchor_name, self.anchor
+        if not self.gui_auto_tempo.value or not self._quiet() or tr.cadence <= 0:
+            if not self.gui_auto_tempo.value and self.gui_tempo_note.content:
+                self.gui_tempo_note.content = ""
+            return
+        vmax = self.gui_max_vel.value
+        peak = float(np.abs(tr.joint_vel).max()) / tr.cadence  # rad per cycle
+        joint = JOINT_NAMES[int(np.abs(tr.joint_vel).max(axis=0).argmax())]
+        want = self._wanted_cadence.setdefault(name, a.cadence)
+        fit = vmax / max(peak, 1e-9) * 0.99
+        target = min(want, fit)
+        note = (f"*Step time held at **{1 / (2 * target):.2f} s**: your "
+                f"{1 / (2 * want):.2f} s would move the "
+                f"{joint.removesuffix('_joint').replace('_', ' ')} faster than {vmax:g} rad/s.*"
+                if want > fit + 1e-4 else "")
+        if self.gui_tempo_note.content != note:
+            self.gui_tempo_note.content = note
+        if abs(target - a.cadence) > 1e-3:
+            self.editor.set_cadence_auto(name, target)
+            self._solve_wanted.set()
+
+    def preset_names(self) -> list[str]:
+        """Walks saved in the gaits folder (the open file first)."""
+        folder = Path(DEFAULT_PATH).parent
+        names = sorted(p.stem for p in folder.glob("*.yaml"))
+        here = self.editor.path.stem if self.editor.path else None
+        if here in names:
+            names.remove(here)
+            names.insert(0, here)
+        return names or ["default"]
+
+    def open_preset(self, name: str) -> None:
+        if self.editor.path is not None and self.editor.path.stem == name:
+            return
+        if self.load(str(Path(DEFAULT_PATH).parent / f"{name}.yaml")):
+            self.message(f"Started from {name}. Shape it with the Style controls, then save it "
+                         "under a new name (File → Path, Save as path).")
+
+    def set_lock_feet(self, on: bool) -> None:
+        with self._lock:
+            self.editor.lock_feet = bool(on)
+            self._solve_wanted.set()
+            self.message("Planted feet locked: they stay on their spot; the legs follow." if on
+                         else "Feet unlocked: the poses play as posed; slides are reported.")
 
     def selection_masks(self) -> tuple[np.ndarray, np.ndarray, str]:
         """(pelvis field mask, joint mask, description) of the selected parts; everything when
@@ -1504,20 +1664,35 @@ class App:
                 self.message(f"Save failed: {e}", "err")
                 return
             self.message(f"Saved {p}.")
+            self._refresh_presets()
             self._sync_gui()
 
-    def load(self, path: str) -> None:
+    def load(self, path: str) -> bool:
         with self._lock:
             self._close_group()
             try:
                 self.editor.load(path)
             except (G.GaitValidationError, OSError, ValueError) as e:
                 self.message(f"Load failed: {e}", "err")
-                return
+                return False
             self.index = 0
+            self._wanted_cadence.clear()
             self.set_anchor(self.walking_motion())
             note = f" Fixed: {'; '.join(self.editor.notes)}" if self.editor.notes else ""
             self.message(f"Loaded {path}.{note}", "warn" if note else "ok")
+            self._refresh_presets()
+            return True
+
+    def _refresh_presets(self) -> None:
+        names = tuple(self.preset_names())
+        self._syncing, was = True, self._syncing
+        try:
+            if tuple(self.gui_preset.options) != names:
+                self.gui_preset.options = names
+            if self.gui_preset.value != names[0]:
+                self.gui_preset.value = names[0]
+        finally:
+            self._syncing = was
 
     # -- view state ----------------------------------------------------------------------------
 
@@ -1547,15 +1722,6 @@ class App:
             self.anchor_name = near.name
         self._anchor_speed = self.anchor.speed
 
-    def make_feasible(self, max_joint_speed: float) -> None:
-        self.message("Re-timing… (about a second)")
-        summary = self._edit(lambda: self.editor.make_feasible(self.anchor_name,
-                                                               max_joint_speed))
-        if self.last_edit_ok and summary:
-            self.show(self.index if self.view == "keyframe" and self.editable else 0)
-            self.message(f"⚙ {summary} Walks at {self.anchor.speed:.2f} m/s now (↶ Undo to "
-                         "go back).")
-
     def start_from_default(self) -> None:
         """Replace your motion's poses and timing with the default walk (one undo step)."""
         self._edit(lambda: self.editor.reset_motion(self.anchor_name))
@@ -1567,7 +1733,7 @@ class App:
         """Play your motion at `speed`: itself at its own speed, else generated from it."""
         with self._lock:
             self._close_group()
-            v = round(float(speed), 2)
+            v = round(min(max(float(speed), 0.0), self.anchor.speed), 2)  # 0 .. your speed
             self.view_speed = None if abs(v - self.anchor.speed) <= 0.005 + 1e-9 else v
             self.set_playing(True)
             self._on_traj_ready()
@@ -1622,7 +1788,8 @@ class App:
     def tick(self, dt: float) -> None:
         """Advance playback by wall-clock dt (phase is integrated, contract A3)."""
         with self._lock:
-            if self._group is not None and time.monotonic() - self._group[1] > GROUP_IDLE_S:
+            if self._group is not None and time.monotonic() - self._group[1] > \
+                    self._group_idle():
                 self._close_group()
             if not self.playing:
                 return
@@ -1636,7 +1803,6 @@ class App:
 
     def _sync_gui(self) -> None:
         """Push model + view state into the widgets (without firing their edit callbacks)."""
-        k = self.current if self.cycle else None
         self._syncing = True
         try:
             name = self.editor.path.name if self.editor.path else "(unsaved)"
@@ -1646,29 +1812,34 @@ class App:
                 self.gui_poses.options = buttons
             if self.gui_phase.value != round(self.phase, 3):
                 self.gui_phase.value = round(self.phase, 3)
-            inbetween = self.editable  # any editable pose can be moved along the step
-            if self.gui_ib_phase.visible != inbetween:
-                self.gui_ib_phase.visible = inbetween
-            if inbetween and self.gui_ib_phase.value != round(k.phase, 3):
-                self.gui_ib_phase.value = round(k.phase, 3)
 
             v0 = self.anchor.speed
-            top = self.editor.latest_top_speed(self.anchor_name)
-            hi = round(max(top[0] if top is not None else v0, 0.01), 2)  # 0.01 grid
-            why = {"joints": f"faster, a joint would pass {self.gui_max_vel.value:g} rad/s",
-                   "reach": "faster, the legs can't reach the longer steps",
-                   "range": "the generated range"}.get(top[1] if top else "", "")
+            hi = round(max(v0, 0.01), 2)  # speeds from standing up to your motion's own
             if (self.gui_watch.min, self.gui_watch.max) != (0.0, hi):
                 self.gui_watch.min, self.gui_watch.max = 0.0, hi
             self.gui_watch.disabled = v0 < MIN_STRIDE_SPEED
-            motion = (f"Your motion walks at **{v0:.2f} m/s**, "
-                      f"{round(self.anchor.cadence * 120)} steps/min. Speeds from 0 to "
-                      f"**{hi:.2f} m/s** are generated from it" + (f" ({why})" if why else "")
-                      + "." if v0 >= MIN_STRIDE_SPEED else
+            st = self.editor.style_values(self.anchor_name)
+            motion = (f"Your motion walks at **{v0:.2f} m/s** (step length "
+                      f"{st['step_length']:.0f} cm ÷ step time {st['step_time']:.2f} s). "
+                      "Slower speeds, down to standing still at 0, are generated from it: "
+                      "shorter *and* slower steps in the same ratio as yours, your style "
+                      f"in full down to {STAND_RAMP:g} m/s, then fading into standing."
+                      if v0 >= MIN_STRIDE_SPEED else
                       "Your motion steps in place (0 m/s). Give the steps some length (move "
                       "the feet fore-aft) to generate walking speeds.")
             if self.gui_motion.content != motion:
                 self.gui_motion.content = motion
+            dragging = self._group[0].removeprefix("style:") if self._group else None
+            for key, val in self.editor.style_values(self.anchor_name).items():
+                h = self.gui_style[key]
+                if key == dragging:
+                    continue  # (the slider under the pointer keeps the pointer's value)
+                v = round(val / h.step) * h.step
+                v = round(v, 2)
+                if v < h.min or v > h.max:
+                    h.min, h.max = min(h.min, v), max(h.max, v)
+                if h.value != v:
+                    h.value = v
             watch = round(self.view_speed if self.view_speed is not None else self.anchor.speed,
                           2)
             if self.gui_watch.value != watch:
@@ -1685,56 +1856,6 @@ class App:
                     f"{t.double_support * 200:.0f}% of the time")
             if self.gui_timing_info.content != info:
                 self.gui_timing_info.content = info
-            if self.selected is None:
-                sel = ("*Click a body part to edit its joints. Shift+click or Shift+drag a box "
-                       "to select several (⧉ Copy copies only those; nothing selected copies "
-                       "the whole pose).*")
-            else:
-                others = sorted(self.selection - {self.selected})
-                sel = f"**{group_title(self.selected)}**" + (
-                    f" (+ {', '.join(group_title(g).lower() for g in others)})" if others else
-                    "") + " · circle a ring like a dial to turn one joint"
-                side = next((x for x in SIDES if self.selected.startswith(x)), None)
-                part = self.selected.split("_")[-1]
-                if self.editable and side and part in ("hip", "knee", "ankle") and \
-                        side in self.editor.stance_sides(self.anchor_name, self.src_index):
-                    other = "right" if side == "left" else "left"
-                    in_air = other not in self.editor.stance_sides(self.anchor_name,
-                                                                   self.src_index)
-                    sel += (f"  \n*This leg is planted: its foot stays put and the body moves "
-                            "instead." + (f" The {other} leg is the one in the air.*" if in_air
-                                          else "*"))
-            near = self.joints_at_limit()
-            if near:
-                sel += "  \n⚠ *at its limit (red): " + ", ".join(
-                    n.removesuffix("_joint").replace("_", " ") for n in near) + "*"
-            if self.gui_sel.content != sel:
-                self.gui_sel.content = sel
-            fields = self.slider_fields()
-            for i, sl in enumerate(self.gui_vals):
-                if i >= len(fields):
-                    if sl.visible:
-                        sl.visible = False
-                    continue
-                key, label = fields[i]
-                if key in PELVIS_EDIT:
-                    _, scale, lo, hi, step = PELVIS_EDIT[key]
-                    v = None if k is None else round(k.pelvis[PELVIS_FIELDS.index(key)] * scale, 1)
-                else:
-                    j = JOINT_INDEX[key]
-                    lo, hi = (round(float(x), 1) for x in np.degrees(self.robot.soft_range[j]))
-                    step = 0.5
-                    v = None if k is None else round(math.degrees(k.joints[j]), 1)
-                if sl.label != label:
-                    sl.label = label
-                if (sl.min, sl.max, sl.step) != (lo, hi, step):
-                    sl.min, sl.max, sl.step = lo, hi, step
-                if v is not None and sl.value != min(max(v, lo), hi):
-                    sl.value = min(max(v, lo), hi)
-                if sl.disabled != (not self.editable):
-                    sl.disabled = not self.editable
-                if not sl.visible:
-                    sl.visible = True
         finally:
             self._syncing = False
 
@@ -1754,9 +1875,12 @@ class App:
 
     def _pose_header(self) -> str:
         if self.view == "trajectory" and self.view_speed is not None:
-            v = self.view_speed
-            return (f"**Watching {v:.2f} m/s** · generated from your {self.anchor.speed:.2f} "
-                    "m/s motion (read-only). Pick a pose in the bar to go back to editing.")
+            v, tr = self.view_speed, self.traj
+            steps = (f" · steps of **{v / tr.cadence / 2 * 100:.0f} cm** every "
+                     f"**{1 / (2 * tr.cadence):.2f} s**" if tr.cadence > 0 and v > 1e-3 else "")
+            return (f"**Watching {v:.2f} m/s**{steps} · generated from your "
+                    f"{self.anchor.speed:.2f} m/s motion, same walk ratio (read-only). Pick a "
+                    "pose in the bar to go back to editing.")
         if self.view == "trajectory":
             what = "Playing" if self.playing else "Scrubbing"
             return f"**{what}** φ {self.phase:.3f} · pick a pose in the phase bar to edit"
@@ -1783,10 +1907,17 @@ class App:
             if not self._solve_wanted.wait(timeout=0.2):
                 continue
             self._solve_wanted.clear()
+            if not self._quiet():
+                # A slider is being dragged: solve once it ends (solving meanwhile slows the
+                # drag down; its pose updates show at once anyway).
+                self._solve_wanted.set()
+                time.sleep(0.05)
+                continue
             name = self.anchor_name
             version, anchor = self.editor.snapshot(name)
             try:
-                tr = anchor_trajectory(self.robot, anchor, ik=LimbIK(self.robot))
+                tr = anchor_trajectory(self.robot, anchor, ik=LimbIK(self.robot),
+                                       plant_feet=self.editor.lock_feet)
             except Exception as e:  # noqa: BLE001  keep editing alive, report
                 print(f"[gait-studio] solve error: {e!r}")
                 continue
@@ -1795,18 +1926,29 @@ class App:
                 if name == self.anchor_name:
                     self._on_traj_ready()
             if not self._solve_wanted.is_set():  # (not while edits keep coming)
-                try:
-                    self.editor.top_speed(name, self.gui_max_vel.value)
-                except Exception as e:  # noqa: BLE001
-                    print(f"[gait-studio] top speed error: {e!r}")
                 with self._lock:
-                    if name == self.anchor_name and not self.playing:
+                    if name == self.anchor_name:
                         self._sync_gui()
 
     def _on_traj_ready(self) -> None:
         with self._lock:
-            tr = self.traj
+            own, current = self.editor.latest_trajectory(self.anchor_name)
+            if current and own is not None:
+                self._auto_tempo(own)
+            tr = self.traj  # (computes your motion's loop if it's missing)
+            self.set_busy(not self.editor.latest_trajectory(self.anchor_name)[1])
             warns = tr.diagnostics.warnings()
+            err = tr.diagnostics.ik_pos_err
+            if not tr.diagnostics.played and err.max() > IK_WARN:  # name the joint
+                i = int(err.max(axis=1).argmax())
+                q, (lo, hi) = tr.joint_pos[i], self.robot.soft_range.T
+                at = [JOINT_NAMES[j].removesuffix("_joint").replace("_", " ")
+                      for j in np.flatnonzero((q - lo < LIMIT_MARGIN) | (hi - q < LIMIT_MARGIN))
+                      if j < 12]  # the legs
+                if at:
+                    warns = [w.replace("(a joint at its limit, or the leg straight)",
+                                       f"({', '.join(at)} at its limit near φ {tr.phase[i]:.2f})")
+                             for w in warns]
             h = harshness(tr, self.gui_max_vel.value)
             vmax = self.gui_max_vel.value
             self._harsh_spans = harsh_spans(h.level, h.joint, h.vel, h.acc, tr.phase, vmax)
@@ -1818,17 +1960,22 @@ class App:
                 after = min((k for k in self.cycle if k.phase > at), key=lambda k: k.phase,
                             default=self.cycle[0])
                 name = lambda k: POSE_TITLES.get(k.label, "the in-between")  # noqa: E731
-                fix = ("⚙ Make feasible slows the steps to fit, or make that swing smaller "
-                       "(Swing size)" if worst[5] == "fast" else
-                       "select that part and use Smooth, or give it more time (move the poses "
-                       "apart)")
+                peak = float(np.abs(tr.joint_vel).max())
+                fit = int(self.anchor.cadence * 120 * vmax / max(peak, 1e-9))
+                fix = (f"at {fit} steps/min or slower it fits (Style → Tempo −), or make that "
+                       "swing smaller" if worst[5] == "fast" else
+                       "give it more time (move the poses apart), or open the filmstrip and "
+                       "fix the frames where it snaps")
                 warns.append(f"{'Too fast' if worst[5] == 'fast' else 'Jerky'} (red in the "
                              f"phase bar): {worst[3]}, between {name(before)} and "
                              f"{name(after)}: {fix}.")
             self._draw_bar(force=True)
             self.gui_warn.content = "".join(f'<p class="gs-warn">⚠ {w}</p>' for w in warns)
             self._rebuild_paths()
+            self._update_strip()
             self._render()
+            if self.playing:
+                self._sync_gui()
 
     # -- rendering -----------------------------------------------------------------------------
 
@@ -1870,6 +2017,8 @@ class App:
                     m.position = self.robot.foot_pivot_world(self.data, s, c.pivot)
 
             self._draw_bar()
+            self._strip_highlight()
+            self._render_onion()
             self._render_edit_widgets(update_handles)
             if self.playing:
                 return  # the side panel doesn't change while playing
@@ -1923,6 +2072,172 @@ class App:
         if self._ring is not None:
             self._draw_dial()
         self.push_ring_outlines()  # the page grabs rings by these outlines
+
+    # -- filmstrip -------------------------------------------------------------------------------
+
+    def set_filmstrip(self) -> None:
+        """Show / hide the filmstrip or change its frame count (the frames become poses)."""
+        with self._lock:
+            self._update_strip()
+            self._render()
+            if len(self.strip):
+                self.message(f"Filmstrip: the left step in {len(self.strip)} even steps, left "
+                             "to right behind the robot. Blue: key pose, green: your pose, "
+                             "grey: in-between. Select grey frames and press ＋ Add to timestep "
+                             "to pose them.")
+
+    def _frame_pose(self, phase: float) -> int | None:
+        """The (left-step) pose a frame at cycle `phase` sits on, if any."""
+        q = phase % G.STEP_SPAN
+        best, at = None, FRAME_SNAP
+        for i, k in enumerate(self.anchor.keyframes):
+            d = abs(k.phase - q)
+            d = min(d, G.STEP_SPAN - d)
+            if d <= at:
+                best, at = i, d
+        return best
+
+    def _update_strip(self) -> None:
+        """Pose the frames from the edited motion's latest loop."""
+        n = int(self.gui_frames.value) if self.gui_strip.value else 0
+        for h in self._strip_labels:
+            h.remove()
+        self._strip_labels.clear()
+        self._strip_current = None
+        if n == 0:
+            self.strip.clear()
+            self.frame_selection.clear()
+            self.strip_marker.visible = False
+            self._strip_phases, self._strip_poses = np.zeros(0), []
+            return
+        tr, _ = self.editor.latest_trajectory(self.anchor_name)
+        tr = tr if tr is not None else self.editor.trajectory(self.anchor_name)
+        phases = np.array(self.editor.frame_phases(n))
+        if len(phases) != len(self._strip_phases):
+            self.frame_selection.clear()
+        self._strip_phases = phases
+        self._strip_poses = [self._frame_pose(p) for p in self._strip_phases]
+        xs = (np.arange(n) - (n - 1) / 2) * STRIP_SPACING
+        offsets = np.stack([xs, np.full(n, STRIP_Y), np.zeros(n)], axis=1)
+        kfs = self.anchor.keyframes  # a frame shows its own pose, exactly
+        qs = np.array([self.qpos_of(G.CycleKeyframe(kfs[j].phase, kfs[j].label, kfs[j].pelvis,
+                                                    kfs[j].joints, False, j))
+                       if j is not None else tr.qpos_at(p)
+                       for p, j in zip(self._strip_phases, self._strip_poses)])
+        self.strip.set_frames(qs, offsets, *self._strip_style())
+        self._strip_qpos = qs.copy()
+        self._strip_qpos[:, 0:3] += offsets
+        kfs = self.anchor.keyframes
+        for i, (ph, j) in enumerate(zip(self._strip_phases, self._strip_poses)):
+            name = ("" if j is None else f" {POSE_TITLES[kfs[j].label]}"
+                    if G.is_key_pose(kfs[j]) else " ◆")
+            self._strip_labels.append(self.server.scene.add_label(
+                f"/filmstrip_labels/{i}", f"{i + 1}{name}",
+                position=(xs[i], STRIP_Y, STRIP_LABEL_Z)))
+
+    def _strip_index(self, phase: float) -> int | None:
+        """The frame nearest cycle `phase` (it is drawn orange); None in the right step."""
+        n = len(self._strip_phases)
+        i = int(round(phase / G.STEP_SPAN * n)) if n else n
+        return i if i < n else None
+
+    def _strip_style(self) -> tuple[np.ndarray, np.ndarray]:
+        """Frame colours: blue key pose, green added pose, grey in-between, yellow selected.
+        (Never per playback frame: re-colouring makes the browser rebuild the strip.)"""
+        n = len(self._strip_phases)
+        kfs = self.anchor.keyframes
+        colors = np.array([FRAME_SELECTED_COLOR if i in self.frame_selection else
+                           FRAME_COLOR if j is None else
+                           FRAME_KEY_COLOR if G.is_key_pose(kfs[j]) else FRAME_POSE_COLOR
+                           for i, j in enumerate(self._strip_poses)], np.uint8).reshape(n, 3)
+        return colors, np.full(n, FRAME_OPACITY, np.float32)
+
+    def _render_onion(self) -> None:
+        """Onion skin: the previous and next poses as ghosts over the edited robot (pose view
+        only)."""
+        on = bool(self.gui_onion.value) and self.view == "keyframe" and len(self.cycle) > 1
+        key = (self.index, self.editor.gait_version, self.anchor_name) if on else None
+        if key == self._onion_drawn:
+            return
+        self._onion_drawn = key
+        n = len(self.cycle)
+        for w, step in (("prev", -1), ("next", 1)):
+            skin = self.onion[w]
+            skin.visible = on
+            if on:
+                skin.set_qpos(self.qpos_of(self.cycle[(self.index + step) % n]))
+
+    def _strip_highlight(self) -> None:
+        """Keep the frame of the shown moment orange (it runs along the strip while playing)."""
+        if not len(self.strip):
+            self._strip_current = None
+            return
+        cur = self._strip_index(self.phase)
+        if cur != self._strip_current:
+            self._strip_current = cur
+            self.strip_marker.visible = cur is not None
+            if cur is not None:
+                self.strip_marker.set_qpos(self._strip_qpos[cur])
+
+    def pick_frame(self, i: int, add: bool = False) -> None:
+        """Click a frame: one that is a pose opens it for editing; an in-between frame is
+        selected (Shift: added to / removed from the selection) and shown, ready for
+        "＋ Add to timestep"."""
+        with self._lock:
+            if not 0 <= i < len(self._strip_phases):
+                return
+            n, phase = len(self._strip_phases), float(self._strip_phases[i])
+            self._close_group()
+            j = self._frame_pose(phase)
+            if j is not None and not add:
+                self._set_frame_selection(set())
+                k = self.anchor.keyframes[j]
+                self.show(j)  # left-step poses come first in the cycle
+                self.message(f"Frame {i + 1}/{n}: editing "
+                             f"{POSE_TITLES.get(k.label, 'its pose')} (φ {k.phase:.3f}).")
+                return
+            if j is not None:
+                return  # already a pose: nothing to add
+            sel = set(self.frame_selection)
+            if add:
+                sel ^= {i}
+            else:
+                sel = {i}
+            self._set_frame_selection(sel)
+            self.set_playing(False)
+            self.seek(phase)  # the interpolated pose at that time
+            frames = ", ".join(str(f + 1) for f in sorted(sel)) or "none"
+            self.message(f"Frame{'s' if len(sel) > 1 else ''} {frames} selected (in-between: "
+                         "interpolated). Press ＋ Add to timestep to make "
+                         f"{'them poses' if len(sel) > 1 else 'it a pose'} you can edit; "
+                         "Shift+click selects more.")
+
+    def _set_frame_selection(self, sel: set[int]) -> None:
+        if sel != self.frame_selection:
+            self.frame_selection = sel
+            if len(self.strip):
+                self.strip.set_colors(*self._strip_style())
+
+    def add_selected_frames(self) -> None:
+        """＋ Add to timestep: the selected frames become poses fixed at their times."""
+        with self._lock:
+            if not self.frame_selection:
+                self.message("Select frames first: click a grey frame in the filmstrip "
+                             "(Shift+click for several).", "err")
+                return
+            sel = sorted(self.frame_selection)
+            phases = [float(self._strip_phases[i]) for i in sel]
+            idx = self._edit(lambda: self.editor.add_frames(self.anchor_name, phases))
+            if not self.last_edit_ok:
+                return
+            self.frame_selection = set()
+            self._update_strip()
+            if idx:
+                self.show(idx[0])
+            frames = ", ".join(str(f + 1) for f in sel)
+            self.message(f"Added frame{'s' if len(sel) > 1 else ''} {frames} to the timestep: "
+                         "each is now a pose fixed at its time (green), posed as the motion "
+                         "passed through it. Edit it; the in-betweens follow.")
 
     # -- lifecycle -----------------------------------------------------------------------------
 

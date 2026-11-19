@@ -33,6 +33,7 @@ from gait_studio.robot import Robot, mat_from_quat, quat_from_rpy, rpy_from_quat
 NUM_SAMPLES = 200
 SLIP_WARN = 0.015  # m a planted foot may slide before it's reported
 HOVER_WARN = 0.01  # m a planted foot may float
+IK_WARN = SLIP_WARN  # m a locked foot may miss its spot (leg too short / joint limit) unreported
 SINK_WARN = 0.01  # m a foot may sink into the floor (splines between poses dip ~6 mm)
 _FD = 1e-4  # phase step for finite differences of continuous signals
 
@@ -192,6 +193,9 @@ class FootPose:
         return FootPose(v[:3].copy(), v[3:].copy())
 
 
+SWING_BLEND = 0.25  # fraction of the swing at each end where the locked foot's motion blends in
+
+
 class FootPlanner:
     """World-frame foot targets for one `Signals` (pelvis track x = stride * phase)."""
 
@@ -280,19 +284,25 @@ class FootPlanner:
         return float(np.linalg.norm(self._swing_ends(side)[0][:2]))
 
     def swing_foot(self, side: str, u: float, cycle: int) -> FootPose:
-        """Splined foot + cubic Hermite correction matching position and velocity at both ends.
+        """Splined foot + a correction that meets the locked foot at both swing ends.
 
-        Acceleration is deliberately not matched: forcing the (momentarily still) toe-off foot's
-        zero acceleration onto a sparse-keyframe swing inflates the correction and drives the
-        foot into the floor. A touchdown acceleration jump is physically an impact anyway.
+        Positions blend with a cubic over the swing (the gap is millimetres). The velocity
+        mismatch (the planted foot moves back with the ground and rolls off its toe; the
+        posed foot doesn't quite) is matched only within SWING_BLEND of each end and fades to
+        zero there, so the middle of the swing is exactly as posed: a correction spread over
+        the whole swing lowered the default walk's swinging foot 2.3 cm at its peak and its
+        knee by 7°. Acceleration is not matched (a touchdown acceleration jump is an impact).
         """
         lo = self.sig.timing.liftoff
         T = 1.0 - lo
         s = (u - lo) / T
         d0, dd0, _, d1, dd1, _ = self._swing_ends(side)
         s2, s3 = s * s, s**3
-        corr = ((2 * s3 - 3 * s2 + 1) * d0 + (s3 - 2 * s2 + s) * T * dd0
-                + (-2 * s3 + 3 * s2) * d1 + (s3 - s2) * T * dd1)
+        tau = SWING_BLEND
+        a = s * (1 - s / tau) ** 2 if s < tau else 0.0  # slope 1 at s=0, gone by tau
+        r = 1.0 - s
+        b = -r * (1 - r / tau) ** 2 if r < tau else 0.0  # slope 1 at s=1, gone by 1-tau
+        corr = (2 * s3 - 3 * s2 + 1) * d0 + (-2 * s3 + 3 * s2) * d1 + T * (a * dd0 + b * dd1)
         phase = G.foot_offset(side) + cycle + u
         return FootPose.from_vec(self.spline_foot(side, phase).vec() + corr)
 
@@ -344,9 +354,11 @@ class Diagnostics:
             out.append(f"Stride mismatch {self.stride_mismatch.max() * 100:.1f} cm: the poses' "
                        "stance feet don't travel speed/cadence. Adjust the keyframes, speed or "
                        "cadence.")
-        if self.ik_pos_err.max() > 1e-3 or self.ik_rot_err.max() > 1e-2:
-            out.append(f"Foot unreachable (IK error {self.ik_pos_err.max() * 1000:.0f} mm): "
-                       "leg too short or joint limit hit; lower the pelvis.")
+        if self.ik_pos_err.max() > IK_WARN:
+            out.append(f"A planted foot can't stay on its spot (misses by "
+                       f"{self.ik_pos_err.max() * 100:.1f} cm): the leg can't reach it there "
+                       "(a joint at its limit, or the leg straight); raise the body (Height) "
+                       "or take shorter steps (Step length).")
         if self.floor_lift.max() > 0.005:
             out.append(f"Swing foot went {self.floor_lift.max() * 100:.1f} cm into the floor "
                        "and was lifted.")
@@ -491,7 +503,7 @@ def _ground_contact(robot: Robot, contact: np.ndarray, pivot: np.ndarray,
 def pose_metrics(robot: Robot, anchor: Anchor, num_samples: int = 100
                  ) -> tuple[float, float, float]:
     """(slip m, peak joint speed per cycle rad/cycle, step speed m/s) of the poses as they
-    play at the speed they walk at. One pass; for searches (feasible.py)."""
+    play at the speed they walk at. One pass."""
     sig = anchor_signals(robot, anchor)
     tr = play_poses(robot, sig, num_samples)
     d = tr.diagnostics
@@ -648,18 +660,21 @@ def speed_trajectory(robot: Robot, anchors: Sequence[Anchor], v: float,
 # Stage B': one authored motion -> every speed (what the viewer uses)
 # ---------------------------------------------------------------------------------------------
 
-CADENCE_BASE = 0.75  # cadence at 0 m/s, as a fraction of the authored motion's cadence
+CADENCE_MIN = 0.5  # slowest step rate generated, as a fraction of the authored one
 MIN_STRIDE_SPEED = 0.05  # m/s: slower authored motions have no stride to scale
 MAX_SPEED_FACTOR = 2.5  # the top speed is searched up to this times the authored speed
 STAND_RAMP = 0.3  # m/s: below this the steps fade into standing still at 0 m/s
 
 
 def cadence_at(anchor: Anchor, v: float) -> float:
-    """Cycles/s at speed v: people take faster *and* longer steps as they speed up. Linear in
-    v through the authored (speed, cadence), CADENCE_BASE of it at standstill."""
+    """Cycles/s at speed v. Speed = step length / step time, and the motion keeps its *walk
+    ratio* (step length / step rate, nearly constant across a person's walking speeds): both
+    the step length and the step rate scale with sqrt(v / authored speed), so at its own
+    speed the motion takes exactly its own steps. Never below CADENCE_MIN of the authored
+    rate (stepping in place at 0 m/s keeps a pace)."""
     if anchor.speed < MIN_STRIDE_SPEED:
         return anchor.cadence
-    return anchor.cadence * (CADENCE_BASE + (1 - CADENCE_BASE) * v / anchor.speed)
+    return anchor.cadence * max(float(np.sqrt(max(v, 0.0) / anchor.speed)), CADENCE_MIN)
 
 
 def stride_scale(anchor: Anchor, v: float) -> float:
@@ -764,8 +779,10 @@ def standing_signals(robot: Robot, sig: Signals, w: float) -> Signals:
 
 
 def motion_at_speed(robot: Robot, anchor: Anchor, v: float, num_samples: int = NUM_SAMPLES,
-                    ik: LimbIK | None = None, stand_still: bool = True) -> Trajectory:
-    """The one authored motion, generated at speed v (Stage B' + C).
+                    ik: LimbIK | None = None, stand_still: bool = True,
+                    plant_feet: bool = False) -> Trajectory:
+    """The one authored motion, generated at speed v (Stage B' + C; `plant_feet`: planted
+    feet locked, see solve_trajectory).
 
     `stand_still`: at 0 m/s the robot stands still (the robot's standing pose) instead of
     stepping in place. Below STAND_RAMP the steps fade into it: the motion generated at the
@@ -774,14 +791,20 @@ def motion_at_speed(robot: Robot, anchor: Anchor, v: float, num_samples: int = N
     ramp = min(STAND_RAMP, anchor.speed)
     if not stand_still or ramp < MIN_STRIDE_SPEED or v >= ramp:
         return solve_trajectory(robot, retarget_signals(robot, anchor, v, num_samples, ik),
-                                num_samples)
+                                num_samples, ik, plant_feet)
     base = retarget_signals(robot, anchor, ramp, num_samples, ik)
-    sig = dataclasses.replace(standing_signals(robot, base, v / ramp), speed=float(v))
-    if v > 1e-9:
-        step = play_poses(robot, sig, num_samples).diagnostics.step_speed
-        if step > 1e-6:
-            sig = dataclasses.replace(sig, cadence=sig.cadence * v / step)
-    return solve_trajectory(robot, sig, num_samples)
+    w = v / ramp
+    sig = dataclasses.replace(standing_signals(robot, base, w), speed=float(v))
+    # The feet's heel-toe roll fades with the steps (at 0 m/s both feet stay flat).
+    t = sig.timing
+    sig = dataclasses.replace(sig, timing=dataclasses.replace(
+        t, heel_strike_angle=t.heel_strike_angle * w, toe_off_angle=t.toe_off_angle * w))
+    if v <= 1e-9:  # standing: nothing moves, nothing to lock
+        return play_poses(robot, sig, num_samples)
+    step = play_poses(robot, sig, num_samples).diagnostics.step_speed
+    if step > 1e-6:
+        sig = dataclasses.replace(sig, cadence=sig.cadence * v / step)
+    return solve_trajectory(robot, sig, num_samples, ik, plant_feet)
 
 
 def top_speed(robot: Robot, anchor: Anchor, ik: LimbIK | None = None,
