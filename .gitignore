@@ -21,6 +21,7 @@ runs/
 wandb/
 outputs/
 *.npz
+exports/
 
 # Editors / OS
 .vscode/

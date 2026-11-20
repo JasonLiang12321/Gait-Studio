@@ -752,10 +752,16 @@ class App:
                 hint="Overlay the previous pose (blue) and the next pose (green) on the robot "
                      "you edit.")
 
-        with gui.add_folder("File", expand_by_default=False):
+        with gui.add_folder("File", expand_by_default=True):
             self.gui_file = gui.add_markdown("")
             self.gui_path = gui.add_text("Path", initial_value=str(self.editor.path or ""))
             self.gui_file_ops = gui.add_button_group("", ("Save", "Save as path", "Load path"))
+            self.gui_export = gui.add_button(
+                "⬇ Export for training", hint=(
+                    "Write everything RL training needs to imitate this style to exports/ "
+                    "(git-ignored): an mjlab motion-tracking clip per speed (0 to your speed), "
+                    "a speed × phase reference table with a reader, the gait, metadata and a "
+                    "README. About 10 s."))
 
     def _build_bar(self) -> None:
         """The phase bar: a panel stretched along the whole bottom edge (see `_ui_css`)."""
@@ -872,6 +878,8 @@ class App:
             h.on_update(guarded(lambda key=key, h=h: self.set_style(key, h.value)))
         self.gui_auto_tempo.on_update(guarded(self.set_auto_tempo))
         self.gui_lock.on_update(guarded(lambda: self.set_lock_feet(self.gui_lock.value)))
+
+        self.gui_export.on_click(lambda _: self.export(background=True))
 
         @self.gui_file_ops.on_click
         def _(_) -> None:
@@ -1508,6 +1516,49 @@ class App:
         if abs(target - a.cadence) > 1e-3:
             self.editor.set_cadence_auto(name, target)
             self._solve_wanted.set()
+
+    def export(self, background: bool = False, out_root: Path | None = None) -> Path | None:
+        """⬇ Export for training (see gait_studio.export). Runs on a thread from the button,
+        with progress in the busy line; returns the folder when run in the foreground."""
+        from gait_studio.export import EXPORT_ROOT, export_motion
+
+        with self._lock:
+            self._close_group()
+            anchor = copy.deepcopy(self.anchor)
+            gait_yaml = G.dumps(self.gait)
+            name = self.editor.path.stem if self.editor.path else "motion"
+            style = {k: round(v, 3) for k, v in self.editor.style_values(self.anchor_name).items()}
+            lock, vmax = self.editor.lock_feet, float(self.gui_max_vel.value)
+
+        def progress(i: int, n: int) -> None:
+            html = (f"<div class='gs-busy'><span class='gs-spin'></span>Exporting for training… "
+                    f"speed {min(i + 1, n)} of {n}</div>") if i < n else ""
+            for h in (self.gui_busy, self.gui_busy_bar):
+                h.content = html
+
+        def run() -> Path | None:
+            try:
+                out = export_motion(self.robot, anchor, gait_yaml, name,
+                                    out_root=out_root or EXPORT_ROOT, lock_feet=lock,
+                                    max_joint_speed=vmax, style=style, progress=progress)
+            except Exception as e:  # noqa: BLE001  report, keep the app alive
+                progress(1, 1)
+                self.message(f"Export failed: {e!r}", "err")
+                return None
+            try:
+                shown = out.relative_to(Path.cwd())
+            except ValueError:
+                shown = out
+            self.message(f"Exported to <b>{shown}</b>: motion clips for mjlab (one per speed, "
+                         "0 to your speed), reference table + reader, gait, metadata, README.")
+            self.notify("Exported for training", str(shown))
+            return out
+
+        self.message("Exporting for training…")
+        if background:
+            threading.Thread(target=run, daemon=True).start()
+            return None
+        return run()
 
     def preset_names(self) -> list[str]:
         """Walks saved in the gaits folder (the open file first)."""

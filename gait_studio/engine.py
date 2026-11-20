@@ -799,8 +799,11 @@ def motion_at_speed(robot: Robot, anchor: Anchor, v: float, num_samples: int = N
     t = sig.timing
     sig = dataclasses.replace(sig, timing=dataclasses.replace(
         t, heel_strike_angle=t.heel_strike_angle * w, toe_off_angle=t.toe_off_angle * w))
-    if v <= 1e-9:  # standing: nothing moves, nothing to lock
-        return play_poses(robot, sig, num_samples)
+    if v <= 1e-9:  # standing: nothing moves, nothing to lock; both feet flat on the floor
+        tr = play_poses(robot, sig, num_samples)
+        down = np.ones_like(tr.contact)
+        return dataclasses.replace(tr, contact=down, heel_contact=down.copy(),
+                                   toe_contact=down.copy())
     step = play_poses(robot, sig, num_samples).diagnostics.step_speed
     if step > 1e-6:
         sig = dataclasses.replace(sig, cadence=sig.cadence * v / step)
