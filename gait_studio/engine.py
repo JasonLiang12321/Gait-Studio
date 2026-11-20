@@ -1,11 +1,8 @@
 """Motion engine: keyframes -> dense, looping trajectory (contracts A8, A9).
 
-    Stage A  anchor -> Signals        periodic, local (Akima) interpolation over keyframes +
+    Stage A  motion -> Signals        periodic, local (Akima) interpolation over keyframes +
                                       mirror
-    Stage B  {anchors}, v -> Signals  speed blending: each anchor's phase is warped so the
-                                      foot events (touchdowns, liftoffs) line up, then
-                                      poses, cadence and timing are interpolated linearly
-                                      between the two anchors around v
+    Stage B' motion, v -> Signals     another speed from the one motion (`motion_at_speed`)
     Stage C  Signals -> Trajectory    the poses as authored (soft-limit clamp only), with the
                                       pelvis carried forward at the speed: x = v * t + dx
 
@@ -18,7 +15,7 @@ which locks each stance foot and IK-corrects the legs; the viewer doesn't use it
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 
 import mujoco
 import numpy as np
@@ -91,86 +88,6 @@ def anchor_signals(robot: Robot, anchor: Anchor) -> Signals:
     joints = np.array([k.joints for k in cyc])
     return Signals(anchor.speed, anchor.cadence, anchor.timing,
                    periodic_keys(phases, pelvis), periodic_keys(phases, joints))
-
-
-# ---------------------------------------------------------------------------------------------
-# Stage B: blending between anchors
-# ---------------------------------------------------------------------------------------------
-
-
-def _event_phases(liftoff: float) -> np.ndarray:
-    """Foot events over one cycle: L touchdown, R liftoff, R touchdown, L liftoff, wrap."""
-    return np.array([0.0, liftoff - 0.5, 0.5, liftoff, 1.0])
-
-
-def phase_warp(liftoff_from: float, liftoff_to: float) -> Callable[[float], float]:
-    """Piecewise-linear phase map taking the foot events of a cycle with `liftoff_from` onto
-    those of a cycle with `liftoff_to` (periodic)."""
-    src, dst = _event_phases(liftoff_from), _event_phases(liftoff_to)
-
-    def warp(phase: float) -> float:
-        cyc = np.floor(phase)
-        return float(cyc + np.interp(phase - cyc, src, dst))
-
-    return warp
-
-
-def _lerp_timing(a: Timing, b: Timing, w: float) -> Timing:
-    return Timing(*[(1 - w) * x + w * y for x, y in
-                    zip(dataclasses.astuple(a), dataclasses.astuple(b))])
-
-
-SPEED_TIE = 0.01  # m/s: motions closer than this count as the same speed
-
-
-def blend_anchors(anchors: Sequence[Anchor]) -> list[Anchor]:
-    """The motions used for blending, by speed. Of motions at the same speed (within
-    SPEED_TIE) only the oldest is used, so a stride still being authored (e.g. a new standing
-    one, at 0 m/s) never disturbs the others."""
-    out: list[Anchor] = []
-    for a in sorted(anchors, key=lambda a: (a.speed, a.created)):
-        same = [b for b in out if abs(b.speed - a.speed) < SPEED_TIE]
-        if not same:
-            out.append(a)
-        elif a.created < same[0].created:
-            out[out.index(same[0])] = a
-    return sorted(out, key=lambda a: a.speed)
-
-
-def blend_weights(speeds: Sequence[float], v: float) -> tuple[int, int, float]:
-    """(lower anchor, upper anchor, weight of upper) for speed v; clamps outside the range."""
-    if v <= speeds[0] or len(speeds) == 1:
-        return 0, 0, 0.0
-    if v >= speeds[-1]:
-        return len(speeds) - 1, len(speeds) - 1, 0.0
-    hi = int(np.searchsorted(speeds, v, side="right"))
-    lo = hi - 1
-    return lo, hi, (v - speeds[lo]) / (speeds[hi] - speeds[lo])
-
-
-def blend_signals(robot: Robot, anchors: Sequence[Anchor], v: float) -> Signals:
-    """Signals at speed v from the anchors (sorted by speed). At an anchor's speed this is
-    exactly that anchor. Between two anchors, each one's phase is warped so the foot events
-    coincide, then poses, cadence and timing are interpolated. Outside the anchors' range the
-    nearest anchor's motion is used, carried at speed v."""
-    anchors = blend_anchors(anchors)
-    lo, hi, w = blend_weights([a.speed for a in anchors], v)
-    a, b = anchors[lo], anchors[hi]
-    sa = anchor_signals(robot, a)
-    if lo == hi or w == 0.0:
-        return dataclasses.replace(sa, speed=float(v))
-    sb = anchor_signals(robot, b)
-    if w == 1.0:
-        return dataclasses.replace(sb, speed=float(v))
-    timing = _lerp_timing(a.timing, b.timing, w)
-    wa, wb = phase_warp(timing.liftoff, a.timing.liftoff), phase_warp(timing.liftoff,
-                                                                        b.timing.liftoff)
-
-    def mix(fa, fb):
-        return lambda ph: (1 - w) * fa(wa(ph)) + w * fb(wb(ph))
-
-    return Signals(float(v), (1 - w) * a.cadence + w * b.cadence, timing,
-                   mix(sa.pelvis, sb.pelvis), mix(sa.joints, sb.joints))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -650,36 +567,35 @@ def matched_speed(robot: Robot, anchor: Anchor) -> float:
     return max(0.0, play_poses(robot, anchor_signals(robot, anchor)).diagnostics.step_speed)
 
 
-def speed_trajectory(robot: Robot, anchors: Sequence[Anchor], v: float,
-                     num_samples: int = NUM_SAMPLES) -> Trajectory:
-    """The motion at any speed v, interpolated between the anchors (Stage B + C)."""
-    return solve_trajectory(robot, blend_signals(robot, anchors, v), num_samples)
-
-
 # ---------------------------------------------------------------------------------------------
 # Stage B': one authored motion -> every speed (what the viewer uses)
 # ---------------------------------------------------------------------------------------------
 
-CADENCE_MIN = 0.5  # slowest step rate generated, as a fraction of the authored one
 MIN_STRIDE_SPEED = 0.05  # m/s: slower authored motions have no stride to scale
 MAX_SPEED_FACTOR = 2.5  # the top speed is searched up to this times the authored speed
 STAND_RAMP = 0.3  # m/s: below this the steps fade into standing still at 0 m/s
 
 
-def cadence_at(anchor: Anchor, v: float) -> float:
+def cadence_at(anchor: Anchor, v: float, stand_still: bool = True) -> float:
     """Cycles/s at speed v. Speed = step length / step time, and the motion keeps its *walk
     ratio* (step length / step rate, nearly constant across a person's walking speeds): both
     the step length and the step rate scale with sqrt(v / authored speed), so at its own
-    speed the motion takes exactly its own steps. Never below CADENCE_MIN of the authored
-    rate (stepping in place at 0 m/s keeps a pace)."""
+    speed the motion takes exactly its own steps. Below STAND_RAMP (where the steps fade
+    into standing, see `motion_at_speed`) the rate stays at the ramp's:
+
+        cadence(v) = cadence0 * sqrt(max(v, STAND_RAMP) / v0)
+
+    (`stand_still` off: stepping in place, the rate keeps scaling down to half at most.)"""
     if anchor.speed < MIN_STRIDE_SPEED:
         return anchor.cadence
-    return anchor.cadence * max(float(np.sqrt(max(v, 0.0) / anchor.speed)), CADENCE_MIN)
+    if stand_still:
+        v = max(v, min(STAND_RAMP, anchor.speed))
+    return anchor.cadence * max(float(np.sqrt(max(v, 0.0) / anchor.speed)), 0.5)
 
 
 def stride_scale(anchor: Anchor, v: float) -> float:
     """How much longer (fore-aft) the feet travel at v than in the authored motion."""
-    return (v / cadence_at(anchor, v)) / anchor.stride
+    return (v / cadence_at(anchor, v, stand_still=False)) / anchor.stride
 
 
 def retarget_signals(robot: Robot, anchor: Anchor, v: float,
@@ -728,7 +644,7 @@ def retarget_signals(robot: Robot, anchor: Anchor, v: float,
         prev = q[legs].copy()
         joints[i] = q[robot.qpos_adr]
     pelvis = np.array([sig.pelvis(ph) for ph in phases])
-    return Signals(float(v), cadence_at(anchor, v), anchor.timing,
+    return Signals(float(v), cadence_at(anchor, v, stand_still=False), anchor.timing,
                    periodic_spline(phases, pelvis), periodic_spline(phases, joints))
 
 
@@ -772,7 +688,7 @@ def _stride_shift(timing: Timing, phases: np.ndarray, x: np.ndarray, neutral: np
 
 def standing_signals(robot: Robot, sig: Signals, w: float) -> Signals:
     """`sig` faded toward the robot's standing pose: w = 1 is `sig`, w = 0 stands still."""
-    stand_p, stand_j = robot.neutral_pelvis(), robot.neutral_joints()
+    stand_p, stand_j = robot.standing_pose()
     return dataclasses.replace(
         sig, pelvis=lambda ph: stand_p + w * (sig.pelvis(ph) - stand_p),
         joints=lambda ph: stand_j + w * (sig.joints(ph) - stand_j))
@@ -786,8 +702,7 @@ def motion_at_speed(robot: Robot, anchor: Anchor, v: float, num_samples: int = N
 
     `stand_still`: at 0 m/s the robot stands still (the robot's standing pose) instead of
     stepping in place. Below STAND_RAMP the steps fade into it: the motion generated at the
-    ramp speed, blended toward standing by v / ramp, with the cadence corrected so the planted
-    feet still move back at exactly v."""
+    ramp speed, blended toward standing by v / ramp, at the ramp's step rate."""
     ramp = min(STAND_RAMP, anchor.speed)
     if not stand_still or ramp < MIN_STRIDE_SPEED or v >= ramp:
         return solve_trajectory(robot, retarget_signals(robot, anchor, v, num_samples, ik),
@@ -804,9 +719,9 @@ def motion_at_speed(robot: Robot, anchor: Anchor, v: float, num_samples: int = N
         down = np.ones_like(tr.contact)
         return dataclasses.replace(tr, contact=down, heel_contact=down.copy(),
                                    toe_contact=down.copy())
-    step = play_poses(robot, sig, num_samples).diagnostics.step_speed
-    if step > 1e-6:
-        sig = dataclasses.replace(sig, cadence=sig.cadence * v / step)
+    # The step rate stays the ramp's (`cadence_at`); the blend shortens the planted feet's
+    # travel to about v / ramp of it (joint blending isn't exactly linear in foot position:
+    # a few mm per cycle, which the foot lock absorbs).
     return solve_trajectory(robot, sig, num_samples, ik, plant_feet)
 
 

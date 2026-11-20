@@ -82,7 +82,6 @@ def test_select_pose_from_bar(app):
 
 
 def test_transport_steps_through_full_cycle(app):
-    app.set_anchor("slow")
     app.show(0)
     for _ in range(len(app.cycle)):
         _press(app, app.gui_transport, "Next ▶")
@@ -99,7 +98,6 @@ def test_transport_steps_through_full_cycle(app):
 
 
 def test_playback_integrates_phase(app):
-    app.set_anchor("slow")
     app.show(0)
     app.set_playing(True)
     for _ in range(30):
@@ -176,7 +174,6 @@ def _ray_at(app, body, direction):
 
 
 def test_selection_sliders_edit_joints(app):
-    app.set_anchor("slow")
     app.show(1)
     app.select("left_elbow")
     for deg in (40.0, 45.0, 50.0):  # one slider drag = one undo step
@@ -207,7 +204,6 @@ def test_planted_thigh_is_editable(app, robot):
 
 
 def test_mirrored_pose_is_read_only(app):
-    app.set_anchor("slow")
     app.select("pelvis")
     app.show(5)
     before = G.dumps(app.gait)
@@ -308,7 +304,6 @@ def test_clicked_part_is_highlighted(app):
 
 
 def test_joint_at_limit_is_shaded_red(app):
-    app.set_anchor("slow")
     app.show(1)
     assert not any(h.visible for _, h in app.limit_skin._handles)
     app.select("left_elbow")

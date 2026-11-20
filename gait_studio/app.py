@@ -83,7 +83,6 @@ EDGE_ON_COS = 0.2
 DIAL_COLOR = (255, 200, 40)  # the swept-angle marker while a ring is dragged
 DIAL_START_COLOR = (150, 150, 150)
 AXIS_COLORS = ((230, 60, 60), (60, 190, 80), (60, 110, 235))  # roll x, pitch y, yaw z
-WALK_SPEED = 0.7  # m/s: with several motions in a file, the one nearest this is edited
 HARSH_SHOW = 0.6  # harshness (1 = at the max joint speed or HARSH_ACC) shown in the bar
 STRIPE_SPACING = 0.25  # m between the floor stripes that move with the ground
 STRIPE_COLOR = (95, 110, 140)
@@ -754,14 +753,13 @@ class App:
 
         with gui.add_folder("File", expand_by_default=True):
             self.gui_file = gui.add_markdown("")
-            self.gui_path = gui.add_text("Path", initial_value=str(self.editor.path or ""))
-            self.gui_file_ops = gui.add_button_group("", ("Save", "Save as path", "Load path"))
+            self.gui_file_ops = gui.add_button_group("", ("Open…", "Save", "Save as…"))
             self.gui_export = gui.add_button(
-                "⬇ Export for training", hint=(
-                    "Write everything RL training needs to imitate this style to exports/ "
-                    "(git-ignored): an mjlab motion-tracking clip per speed (0 to your speed), "
-                    "a speed × phase reference table with a reader, the gait, metadata and a "
-                    "README. About 10 s."))
+                "⬇ Export for training…", hint=(
+                    "Save the reference RL training imitates as one .npz file, where you "
+                    "choose: the poses at every speed from 0 to your motion's (each 0.01 m/s) "
+                    "× 200 phases, the cadence and contact timing, names, and this gait. "
+                    "Read it with gait_studio.reference.Reference. About 10 s."))
 
     def _build_bar(self) -> None:
         """The phase bar: a panel stretched along the whole bottom edge (see `_ui_css`)."""
@@ -879,17 +877,17 @@ class App:
         self.gui_auto_tempo.on_update(guarded(self.set_auto_tempo))
         self.gui_lock.on_update(guarded(lambda: self.set_lock_feet(self.gui_lock.value)))
 
-        self.gui_export.on_click(lambda _: self.export(background=True))
+        self.gui_export.on_click(lambda _: self._in_thread(self.export_as))
 
         @self.gui_file_ops.on_click
         def _(_) -> None:
             op = self.gui_file_ops.value
             if op == "Save":
                 self.save()
-            elif op == "Save as path":
-                self.save(self.gui_path.value)
+            elif op == "Save as…":
+                self._in_thread(self.save_as)
             else:
-                self.load(self.gui_path.value)
+                self._in_thread(self.open_file)
 
     def _set(self, handle, value) -> None:
         """Write a GUI value without triggering its edit callback."""
@@ -1517,18 +1515,57 @@ class App:
             self.editor.set_cadence_auto(name, target)
             self._solve_wanted.set()
 
-    def export(self, background: bool = False, out_root: Path | None = None) -> Path | None:
-        """⬇ Export for training (see gait_studio.export). Runs on a thread from the button,
-        with progress in the busy line; returns the folder when run in the foreground."""
-        from gait_studio.export import EXPORT_ROOT, export_motion
+    # -- files -------------------------------------------------------------------------------
+
+    GAIT_FILES = {"Gait (*.yaml)": "*.yaml", "Training export (*.npz)": "*.npz"}
+    EXPORT_FILES = {"Training export (*.npz)": "*.npz"}
+
+    def _in_thread(self, fn) -> None:
+        """Run a button's action (it waits on a file dialog) off viser's callback thread."""
+        threading.Thread(target=fn, daemon=True).start()
+
+    def _pick(self, kind: str, title: str, filters: dict[str, str], name: str = "") -> str | None:
+        """The system's Open / Save dialog, starting in the current folder; None if cancelled
+        or there is no desktop to show it on (then says so)."""
+        from gait_studio import dialogs
+        try:
+            if kind == "save":
+                return dialogs.save_file(title, name, filters)
+            return dialogs.open_file(title, filters)
+        except dialogs.DialogUnavailable as e:
+            self.message(f"Can't show a file dialog: {e}.", "err")
+            return None
+
+    def _stem(self) -> str:
+        return self.editor.path.stem if self.editor.path else "motion"
+
+    def open_file(self) -> None:
+        """Open…: a gait (.yaml) or the gait inside a training export (.npz)."""
+        path = self._pick("open", "Open a gait", self.GAIT_FILES)
+        if path:
+            self.load(path)
+
+    def save_as(self) -> None:
+        path = self._pick("save", "Save the gait as", {"Gait (*.yaml)": "*.yaml"},
+                          f"{self._stem()}.yaml")
+        if path:
+            self.save(path if path.endswith((".yaml", ".yml")) else path + ".yaml")
+
+    def export_as(self) -> None:
+        path = self._pick("save", "Export for training", self.EXPORT_FILES, f"{self._stem()}.npz")
+        if path:
+            self.export(path)
+
+    def export(self, path: str | Path, background: bool = False) -> Path | None:
+        """Write the training reference to `path` (see gait_studio.export), with progress in
+        the busy line; returns the file (None if it failed, or when run in the background)."""
+        from gait_studio.export import export_reference
 
         with self._lock:
             self._close_group()
             anchor = copy.deepcopy(self.anchor)
             gait_yaml = G.dumps(self.gait)
-            name = self.editor.path.stem if self.editor.path else "motion"
-            style = {k: round(v, 3) for k, v in self.editor.style_values(self.anchor_name).items()}
-            lock, vmax = self.editor.lock_feet, float(self.gui_max_vel.value)
+            lock = self.editor.lock_feet
 
         def progress(i: int, n: int) -> None:
             html = (f"<div class='gs-busy'><span class='gs-spin'></span>Exporting for training… "
@@ -1538,9 +1575,8 @@ class App:
 
         def run() -> Path | None:
             try:
-                out = export_motion(self.robot, anchor, gait_yaml, name,
-                                    out_root=out_root or EXPORT_ROOT, lock_feet=lock,
-                                    max_joint_speed=vmax, style=style, progress=progress)
+                out = export_reference(self.robot, anchor, gait_yaml, path, lock_feet=lock,
+                                       progress=progress)
             except Exception as e:  # noqa: BLE001  report, keep the app alive
                 progress(1, 1)
                 self.message(f"Export failed: {e!r}", "err")
@@ -1549,8 +1585,9 @@ class App:
                 shown = out.relative_to(Path.cwd())
             except ValueError:
                 shown = out
-            self.message(f"Exported to <b>{shown}</b>: motion clips for mjlab (one per speed, "
-                         "0 to your speed), reference table + reader, gait, metadata, README.")
+            self.message(f"Exported to <b>{escape(str(shown))}</b>: the reference poses from 0 "
+                         f"to {anchor.speed:.2f} m/s for training "
+                         f"({out.stat().st_size / 1e6:.1f} MB).")
             self.notify("Exported for training", str(shown))
             return out
 
@@ -1575,7 +1612,7 @@ class App:
             return
         if self.load(str(Path(DEFAULT_PATH).parent / f"{name}.yaml")):
             self.message(f"Started from {name}. Shape it with the Style controls, then save it "
-                         "under a new name (File → Path, Save as path).")
+                         "under a new name (File → Save as…).")
 
     def set_lock_feet(self, on: bool) -> None:
         with self._lock:
@@ -1748,10 +1785,8 @@ class App:
     # -- view state ----------------------------------------------------------------------------
 
     def walking_motion(self) -> str:
-        """The motion you edit: a file may hold several (e.g. the default's 0 / 0.35 / 0.7
-        m/s); Gait Studio edits the walking one (closest to WALK_SPEED) and generates the
-        other speeds from it."""
-        return min(self.gait.anchors, key=lambda a: abs(a.speed - WALK_SPEED)).name
+        """The motion you edit (a gait holds one; every other speed is generated from it)."""
+        return self.gait.motion.name
 
     def set_anchor(self, name: str) -> None:
         with self._lock:

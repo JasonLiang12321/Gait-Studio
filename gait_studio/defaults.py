@@ -16,7 +16,7 @@ import numpy as np
 
 from gait_studio.g1 import JOINT_INDEX, SIDES
 from gait_studio.gait import (Anchor, Gait, Keyframe, Timing, contact_state, foot_offset,
-                              key_pose_phases, save)
+                              MOTION, WALK_SPEED, key_pose_phases, save)
 from gait_studio.ik import LimbIK
 from gait_studio.robot import Robot, mat_from_quat, quat_from_rpy
 
@@ -162,10 +162,10 @@ def make_anchor(robot: Robot, p: StyleParams, ik: LimbIK | None = None) -> Ancho
 def default_gait(robot: Robot | None = None) -> Gait:
     robot = robot or Robot.load()
     ik = LimbIK(robot)
-    g = Gait(anchors=[make_anchor(robot, p, ik) for p in DEFAULT_STYLES])
-    for i, a in enumerate(g.anchors):
-        a.created = i
-    return g
+    style = min(DEFAULT_STYLES, key=lambda p: abs(p.speed - WALK_SPEED))
+    a = make_anchor(robot, style, ik)
+    a.name = MOTION
+    return Gait(anchors=[a])
 
 
 def main() -> None:

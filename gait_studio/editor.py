@@ -30,9 +30,7 @@ import numpy as np
 from gait_studio import gait as G
 from gait_studio.defaults import DEFAULT_PATH
 from gait_studio.engine import (FootPose, Trajectory, anchor_signals, anchor_trajectory,
-                                blend_anchors,
-                                blend_signals, lift_above_floor, matched_speed,
-                                motion_at_speed, speed_trajectory, top_speed)
+                                lift_above_floor, matched_speed, motion_at_speed, top_speed)
 from gait_studio.g1 import (FOOT_BODY, HAND_SITE, JOINT_GROUPS, JOINT_INDEX, LEG_JOINTS,
                             PELVIS_FIELDS, SIDES)
 from gait_studio.gait import (INBETWEEN_LABEL, KEY_POSES, Anchor, Gait, GaitValidationError,
@@ -178,16 +176,12 @@ class GaitEditor:
                 self._snap_key_poses(a)
                 self.notes.append(f"{a.title}: key poses were out of order; put back at their "
                                   "timing phases")
-        if len({a.created for a in self.gait.anchors}) < len(self.gait.anchors):
-            for i, a in enumerate(self.gait.anchors):
-                a.created = i
         for a in self.gait.anchors:
             before = a.speed
             self._match_speed(a)
             if abs(a.speed - before) > 0.01:
                 self.notes.append(f"the motion saved at {G.speed_title(before)} walks at "
                                   f"{a.title}: speed matched to its poses")
-        self._sort_anchors()
         G.validate(self.gait)
         if self.notes:
             self.dirty = True
@@ -245,21 +239,6 @@ class GaitEditor:
         self.store_trajectory(name, v, traj)
         return traj
 
-    def speed_trajectory(self, speed: float) -> Trajectory:
-        """The motion at any speed, interpolated between the anchors (cached per speed)."""
-        speed = round(float(speed), 3)
-        with self.lock:
-            cached = self._speed_traj.get(speed)
-            if cached and cached[0] == self.gait_version:
-                return cached[1]
-            version, anchors = self.gait_version, copy.deepcopy(self.gait.anchors)
-        traj = speed_trajectory(self.robot, anchors, speed)
-        with self.lock:
-            if len(self._speed_traj) > 64:
-                self._speed_traj.clear()
-            self._speed_traj[speed] = (version, traj)
-        return traj
-
     def motion_at_speed(self, name: str, speed: float, stand_still: bool = True) -> Trajectory:
         """Motion `name` generated at any speed (same style, stride scaled, legs re-solved;
         standing still at 0 m/s unless `stand_still` is off); cached per (version, speed).
@@ -303,16 +282,6 @@ class GaitEditor:
         cached = self._top.get((name, "latest"))
         return cached[1] if cached else None
 
-    @property
-    def speed_range(self) -> tuple[float, float]:
-        active = blend_anchors(self.gait.anchors)
-        return active[0].speed, active[-1].speed
-
-    def anchor_at(self, speed: float) -> str | None:
-        """The motion used at this speed (within 5 mm/s), if any."""
-        return next((a.name for a in blend_anchors(self.gait.anchors)
-                     if abs(a.speed - speed) <= 0.005 + 1e-9), None)  # 0.01 slider grid
-
     def latest_trajectory(self, name: str) -> tuple[Trajectory | None, bool]:
         """(most recent trajectory, is_current) without computing."""
         with self.lock:
@@ -348,7 +317,6 @@ class GaitEditor:
                             self._speed_stale.add(a.name)
                         else:
                             self._match_speed(a)
-                self._sort_anchors()
                 G.validate(self.gait)
             except (GaitValidationError, EditError) as e:
                 self.gait = before
@@ -364,14 +332,6 @@ class GaitEditor:
         """A motion walks at the speed its poses step at (how fast the planted feet move back
         under the body); edits to poses, timing or cadence change it."""
         a.speed = round(matched_speed(self.robot, a), 3)
-
-    def _sort_anchors(self) -> None:
-        self.gait.anchors.sort(key=lambda a: (a.speed, a.created))
-
-    def ignored(self, name: str) -> bool:
-        """True if another (older) motion walks at the same speed, so this one isn't used for
-        the speeds in between (until its steps give it a speed of its own)."""
-        return all(a.name != name for a in blend_anchors(self.gait.anchors))
 
     def _propagate(self, a: Anchor) -> None:
         """Following keyframes take the previous keyframe's pose (stance feet re-planted)."""
@@ -415,7 +375,6 @@ class GaitEditor:
                         self.version[a.name] = self.version.get(a.name, 0) + 1
                         changed = True
             if changed:
-                self._sort_anchors()
                 self.gait_version += 1
 
     @property
@@ -847,15 +806,10 @@ class GaitEditor:
     # -- revert to the default gait ------------------------------------------------------------
 
     def _reference_anchor(self, name: str) -> Anchor:
-        """The default gait's anchor with this name, else the one closest in speed."""
+        """The default gait's motion."""
         if self._reference is None:
             self._reference = G.load(DEFAULT_PATH)
-        ref = self._reference
-        try:
-            return ref.anchor(name)
-        except KeyError:
-            speed = self.anchor(name).speed
-            return min(ref.anchors, key=lambda a: abs(a.speed - speed))
+        return self._reference.motion
 
     def _reference_pose(self, name: str, k: Keyframe) -> tuple[np.ndarray, np.ndarray]:
         ref = self._reference_anchor(name)
@@ -964,42 +918,6 @@ class GaitEditor:
         speed is always the one its poses walk at."""
         with self._edit(name):
             self.anchor(name).cadence = float(cadence)
-
-    # -- motions at different speeds -----------------------------------------------------------
-
-    def add_anchor(self, speed: float) -> str:
-        """Author a new motion near `speed`. It starts as the motion interpolated at that
-        speed, so it walks at about that speed. Outside the current range it starts as a copy
-        of the nearest motion, which walks at that motion's speed (and is ignored as a tie)
-        until its steps are lengthened or shortened. Returns its id."""
-        speed = round(float(speed), 2)
-        if not (0.0 <= speed <= 3.0):
-            raise EditError("speed must be between 0 and 3 m/s")
-        if self.anchor_at(speed) is not None:
-            raise EditError(f"there is already a motion at {G.speed_title(speed)}")
-        with self.lock:
-            anchors = self.gait.anchors
-            lo, hi = self.speed_range
-            if speed < lo or speed > hi:  # no interpolation there: copy the nearest motion
-                new = copy.deepcopy(blend_anchors(anchors)[0 if speed < lo else -1])
-                for k in new.keyframes:
-                    k.follows = False
-            else:
-                sig = blend_signals(self.robot, anchors, speed)
-                timing = Timing(*[round(x, 4) for x in dataclasses.astuple(sig.timing)])
-                kfs = []
-                for label, ph in key_pose_phases(timing).items():
-                    pelvis = sig.pelvis(ph)
-                    joints = np.clip(sig.joints(ph), *self.robot.soft_range.T)
-                    kfs.append(Keyframe(ph, pelvis, joints, label))
-                new = Anchor("", speed, round(sig.cadence, 4), timing, kfs)
-            new.name = G.new_anchor_name({a.name for a in anchors}, speed)
-            new.speed = speed
-            new.created = max(a.created for a in anchors) + 1
-            with self._edit(new.name):
-                self.gait.anchors.append(new)
-                self._snap_key_poses(new)
-            return new.name
 
     def reshape(self, name: str, kind: str, amount: float, joint_mask: np.ndarray,
                 pelvis_mask: np.ndarray, start: Anchor | None = None) -> None:
@@ -1201,7 +1119,6 @@ class GaitEditor:
             a = self.anchor(name)
             a.cadence = round(float(np.clip(cadence, 0.2, 2.5)), 4)
             self._match_speed(a)
-            self._sort_anchors()
             self.dirty = True
             self.version[name] = self.version.get(name, 0) + 1
             self.gait_version += 1
@@ -1216,12 +1133,6 @@ class GaitEditor:
             a.keyframes = copy.deepcopy(ref.keyframes)
             for k in a.keyframes:
                 k.follows = False
-
-    def delete_anchor(self, name: str) -> None:
-        if len(self.gait.anchors) == 1:
-            raise EditError("the gait needs at least one motion")
-        with self._edit(None):
-            self.gait.anchors = [a for a in self.gait.anchors if a.name != name]
 
     # -- hands / feet world poses for handles --------------------------------------------------
 
@@ -1250,9 +1161,22 @@ class GaitEditor:
             return p
 
     def load(self, path: str | Path) -> None:
-        g = G.load(path)  # raises GaitValidationError on a bad file, gait untouched
+        """Open a gait .yaml, or the gait inside a training export (.npz: it then saves as
+        the .yaml beside it)."""
+        path = Path(path)
+        exported = path.suffix == ".npz"
+        if exported:
+            from gait_studio.export import gait_yaml_of
+            try:
+                text = gait_yaml_of(path)
+            except (KeyError, ValueError) as e:
+                raise GaitValidationError(f"{path.name} is not a Gait Studio export") from e
+            g = G.loads(text)
+            path = path.with_suffix(".yaml")
+        else:
+            g = G.load(path)  # raises GaitValidationError on a bad file, gait untouched
         with self.lock:
-            self.gait, self.path, self.dirty = g, Path(path), False
+            self.gait, self.path, self.dirty = g, path, exported
             self._normalise()
             self._undo.clear()
             self._redo.clear()

@@ -4,7 +4,6 @@ import pytest
 from gait_studio import gait as G
 from gait_studio.defaults import DEFAULT_PATH
 from gait_studio.editor import EditError, GaitEditor
-from gait_studio.engine import speed_trajectory
 from gait_studio.g1 import JOINT_INDEX
 from gait_studio.robot import quat_from_rpy
 
@@ -84,15 +83,15 @@ def test_key_pose_landing_on_an_inbetween_replaces_it(ed):
 
 def test_open_adds_missing_key_poses(robot, ik, tmp_path):
     g = G.load(DEFAULT_PATH)
-    a = g.anchor("slow")
+    a = g.motion
     a.keyframes = [k for k in a.keyframes if k.label in ("contact", "passing")]
     a.keyframes[1].phase = 0.29  # off its timing phase
     p = tmp_path / "partial.yaml"
     G.save(g, p)
     ed = GaitEditor.open(robot, p, ik)
-    assert [k.label for k in ed.keyframes("slow")] == list(G.KEY_POSES)
-    phases = G.key_pose_phases(ed.anchor("slow").timing)
-    assert [k.phase for k in ed.keyframes("slow")] == [phases["contact"], phases["down"], 0.29,
+    assert [k.label for k in ed.keyframes("walk")] == list(G.KEY_POSES)
+    phases = G.key_pose_phases(ed.anchor("walk").timing)
+    assert [k.phase for k in ed.keyframes("walk")] == [phases["contact"], phases["down"], 0.29,
                                                        phases["up"]]  # passing stays put
     assert ed.dirty and any("added key pose" in n for n in ed.notes)
 
@@ -472,46 +471,19 @@ def test_rotate_waist(ed):
     assert np.isclose(ed.keyframe("walk", 0).joints[wy], y0 + 0.2, atol=2e-3)
 
 
-# -- motions at different speeds ---------------------------------------------------------------
-
-
-def test_add_motion_between_speeds_starts_as_the_interpolation(ed):
-    name = ed.add_anchor(0.5)
-    assert [a.name for a in ed.gait.anchors] == ["in_place", "slow", name, "walk"]
-    a = ed.anchor(name)
-    assert abs(a.speed - 0.5) < 0.02  # walks at about the speed it was interpolated at
-    assert {k.label for k in a.keyframes} >= set(G.KEY_POSES) and not ed.ignored(name)
-    before = speed_trajectory(ed.robot, G.load(DEFAULT_PATH).anchors, 0.5)
-    tr = ed.trajectory(name)
-    assert np.abs(tr.joint_pos - before.joint_pos).max() < 0.03  # same motion, now editable
-    assert ed.undo() and [a.name for a in ed.gait.anchors] == ["in_place", "slow", "walk"]
-
-
-def test_add_motion_outside_the_range_copies_the_nearest(ed):
-    name = ed.add_anchor(1.0)
-    walk, new = ed.anchor("walk"), ed.anchor(name)
-    assert new.speed == walk.speed and new.cadence == walk.cadence  # same steps, same speed
-    np.testing.assert_allclose(new.keyframes[0].joints, walk.keyframes[0].joints)
-    assert ed.ignored(name) and not ed.ignored("walk")  # a tie: the older one is used
-
-
-def test_add_motion_refused_at_an_existing_speed(ed):
-    with pytest.raises(EditError, match="already a motion at 0.35 m/s"):
-        ed.add_anchor(0.351)
+# -- the motion's speed ------------------------------------------------------------------------
 
 
 def test_speed_is_matched_to_the_poses(ed):
-    """Speeds come from the steps: the default motions walk at their nominal speeds, faster
-    steps (cadence) walk faster, and a standing stride walks at 0 m/s (a tie with the
-    in-place motion, so the newer one is ignored for in-between speeds)."""
-    np.testing.assert_allclose([a.speed for a in ed.gait.anchors], [0.0, 0.35, 0.7], atol=0.01)
-    v = ed.anchor("slow").speed
-    ed.set_motion("slow", cadence=1.0)
-    assert np.isclose(ed.anchor("slow").speed, v * 1.0 / 0.85, atol=2e-3)
-    ed.new_stride("slow")
-    assert ed.anchor("slow").speed < 0.005 and ed.ignored("slow")  # (heel-toe roll: ~1 mm/s)
-    assert [a.name for a in ed.gait.anchors] == ["in_place", "slow", "walk"]
-    assert ed.speed_range == (0.0, ed.anchor("walk").speed)
+    """Speeds come from the steps: faster steps (cadence) walk faster, and a standing stride
+    walks at 0 m/s."""
+    assert [a.name for a in ed.gait.anchors] == ["walk"]
+    v = ed.anchor("walk").speed
+    assert abs(v - 0.7) < 0.01
+    ed.set_motion("walk", cadence=1.0)
+    assert np.isclose(ed.anchor("walk").speed, v * 1.0 / 0.95, atol=2e-3)
+    ed.new_stride("walk")
+    assert ed.anchor("walk").speed < 0.005  # (heel-toe roll: ~1 mm/s)
 
 
 def test_pose_edits_change_the_speed(ed):
@@ -519,22 +491,6 @@ def test_pose_edits_change_the_speed(ed):
     k = ed.key_pose_index("walk", "contact")
     ed.set_joint("walk", k, "left_hip_pitch_joint", ed.keyframe("walk", k).joints[0] - 0.15)
     assert ed.anchor("walk").speed != v
-
-
-def test_delete_motion(ed):
-    ed.delete_anchor("slow")
-    assert [a.name for a in ed.gait.anchors] == ["in_place", "walk"]
-    ed.delete_anchor("walk")
-    with pytest.raises(EditError, match="at least one"):
-        ed.delete_anchor("in_place")
-
-
-def test_speed_trajectory_tracks_edits(ed):
-    a = ed.speed_trajectory(0.5)
-    assert ed.speed_trajectory(0.5) is a  # cached
-    ed.set_joint("walk", 0, "left_elbow_joint", 0.9)
-    b = ed.speed_trajectory(0.5)
-    assert b is not a and not np.allclose(a.joint_pos, b.joint_pos)
 
 
 def test_speed_is_matched_when_a_drag_ends(ed):

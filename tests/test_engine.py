@@ -6,11 +6,25 @@ import pytest
 
 from gait_studio import gait as G
 from gait_studio.defaults import DEFAULT_PATH
-from gait_studio.engine import (NUM_SAMPLES, anchor_trajectory, blend_signals, phase_warp,
-                                speed_trajectory)
-from gait_studio.robot import mat_from_quat
+from gait_studio.defaults import DEFAULT_STYLES, make_anchor
+from gait_studio.engine import NUM_SAMPLES, anchor_trajectory
+from gait_studio.robot import Robot, mat_from_quat
 
-GAIT = G.load(DEFAULT_PATH)
+
+class _Styles:
+    """The default styles (standing in place, slow, walk) as motions to test the engine on;
+    "walk" is the default gait's motion."""
+
+    def __init__(self):
+        robot = Robot.load()
+        self.anchors = [make_anchor(robot, p) for p in DEFAULT_STYLES if p.name != "walk"]
+        self.anchors.append(G.load(DEFAULT_PATH).motion)
+
+    def anchor(self, name):
+        return next(a for a in self.anchors if a.name == name)
+
+
+GAIT = _Styles()
 NAMES = [a.name for a in GAIT.anchors]
 
 
@@ -194,56 +208,10 @@ def test_standing_poses_glide_and_say_so(robot):
     assert any("slide" in w and "0.00 m/s" in w for w in d.warnings())
 
 
-# -- blending between speeds -------------------------------------------------------------------
-
-
-def test_phase_warp_lines_up_foot_events():
-    w = phase_warp(0.6, 0.65)
-    for src, dst in ((0.0, 0.0), (0.1, 0.15), (0.5, 0.5), (0.6, 0.65), (1.0, 1.0), (1.6, 1.65)):
-        assert np.isclose(w(src), dst)
-
-
-@pytest.mark.parametrize("name", NAMES)
-def test_blend_at_an_anchor_speed_is_that_anchor(robot, played, name):
-    a = GAIT.anchor(name)
-    tr = speed_trajectory(robot, GAIT.anchors, a.speed)
-    np.testing.assert_allclose(tr.joint_pos, played[name].joint_pos, atol=1e-12)
-    assert tr.cadence == a.cadence
-
-
-def test_blend_between_anchors(robot):
-    slow, walk = GAIT.anchor("slow"), GAIT.anchor("walk")
-    v = 0.5 * (slow.speed + walk.speed)
-    sig = blend_signals(robot, GAIT.anchors, v)
-    assert np.isclose(sig.cadence, 0.5 * (slow.cadence + walk.cadence))
-    assert np.isclose(sig.timing.liftoff, 0.5 * (slow.timing.liftoff + walk.timing.liftoff))
-    # touchdown poses (phase 0 in every anchor) blend directly
-    np.testing.assert_allclose(sig.joints(0.0), 0.5 * (blend_signals(robot, GAIT.anchors,
-                               slow.speed).joints(0.0) + blend_signals(
-                               robot, GAIT.anchors, walk.speed).joints(0.0)), atol=1e-12)
-    d = speed_trajectory(robot, GAIT.anchors, v).diagnostics
-    assert d.slip.max() < 0.01 and np.isclose(d.step_speed, v, atol=0.03)
-
-
-def test_blend_is_continuous_in_speed(robot):
-    a = speed_trajectory(robot, GAIT.anchors, 0.5)
-    b = speed_trajectory(robot, GAIT.anchors, 0.501)
-    assert np.abs(a.joint_pos - b.joint_pos).max() < 2e-3
-
-
-def test_blend_outside_the_range_uses_the_nearest_anchor(robot, played):
-    tr = speed_trajectory(robot, GAIT.anchors, 0.9)
-    np.testing.assert_allclose(tr.joint_pos, played["walk"].joint_pos, atol=1e-12)
-    assert tr.speed == 0.9
-
-
-def test_matched_speed_and_ties(robot):
-    from gait_studio.engine import blend_anchors, matched_speed
+def test_matched_speed(robot):
+    from gait_studio.engine import matched_speed
     walk = GAIT.anchor("walk")
     assert abs(matched_speed(robot, walk) - walk.speed) < 0.02
-    twin = dataclasses.replace(walk, name="twin", created=99)
-    used = blend_anchors([*GAIT.anchors, twin])
-    assert [a.name for a in used] == ["in_place", "slow", "walk"]  # the newer twin is ignored
 
 
 def test_keyframe_interpolation_is_local(robot):
@@ -290,7 +258,27 @@ def test_slow_speeds_fade_into_standing(robot, v):
     d = tr.diagnostics
     assert abs(d.step_speed - v) < 0.005 and d.warnings() == []
     if v == 0.0:
-        np.testing.assert_allclose(tr.joint_pos, np.tile(robot.neutral_joints(), (len(tr.joint_pos), 1)))
+        np.testing.assert_allclose(tr.joint_pos, np.tile(robot.standing_pose()[1], (len(tr.joint_pos), 1)))
+
+
+def test_cadence_rule_and_standing_is_the_limit(robot):
+    """cadence(v) = c0 * sqrt(max(v, STAND_RAMP) / v0) exactly, and 0 m/s is the limit of
+    the slowest steps (no jump in pose or step rate when stopping), feet locked or not."""
+    from gait_studio.engine import STAND_RAMP, motion_at_speed
+    a = GAIT.anchor("walk")
+    for v in (0.0, 0.05, 0.2, STAND_RAMP, 0.5, a.speed):
+        tr = motion_at_speed(robot, a, v, plant_feet=True)
+        assert tr.cadence == pytest.approx(a.cadence * np.sqrt(max(v, STAND_RAMP) / a.speed))
+        assert tr.diagnostics.slip.max() < 1e-3
+    for lock in (True, False):
+        still = motion_at_speed(robot, a, 0.0, plant_feet=lock).joint_pos
+        creep = motion_at_speed(robot, a, 1e-4, plant_feet=lock).joint_pos
+        assert np.degrees(np.abs(creep - still).max()) < 0.1
+    p, j = robot.standing_pose()
+    d = robot.fk(robot.qpos_from_pose(p, j))
+    for s in ("left", "right"):
+        assert abs(robot.sole_pitch_world(d, s)) < 1e-9
+        assert abs(robot.foot_pivot_world(d, s, "flat")[2]) < 1e-9
 
 
 def test_top_speed(robot):

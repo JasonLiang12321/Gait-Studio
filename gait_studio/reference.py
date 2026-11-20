@@ -1,17 +1,20 @@
-"""Read a Gait Studio export's reference table (torch-free; copied into every export).
+"""The training side of an export (`gait_studio.export`): batched, on the GPU.
 
-    from reference import Reference
-    ref = Reference("exports/my_walk_20261119-120000")      # folder or reference_table.npz
-    ref.speed_range                                         # (0.0, top authored speed)
-    f = ref.cadence(0.5)                                    # gait cycles/s at 0.5 m/s
-    phase = (phase + f * dt) % 1.0                          # integrate phase (A3)
-    frame = ref.lookup(0.5, phase)                          # dict of arrays for that moment
-    frame["joint_pos"], frame["body_pos"], frame["contact"]
+    ref = Reference("walk.npz", device="cuda")
+    phase = (phase + ref.cadence(v) * dt) % 1.0      # (N,) per environment
+    target = ref.lookup(v, phase)                     # dict of (N, ...) tensors
+    contact = ref.contact(v, phase)                   # (N, 2) bool [left, right]
+    w = ref.contact_weight(v)                         # (N,) fade the contact reward to 0 at 0 m/s
 
-Lookup is linear in speed (between the table's speeds, clamped to its range) and in phase
-(periodic). Quaternions are blended and re-normalised (hemisphere-aligned). Positions are in
-the treadmill frame: x is relative to the ground moving back at the speed (add v * t for a
-world track). Contacts are the nearest sample's booleans.
+Poses come from the table, linear in speed (between its rows, clamped to 0 .. v0) and in
+phase (periodic); quaternions are blended and re-normalised. Cadence, contacts and the
+contact weight are exact rules from the motion's numbers stored with the table:
+
+    cadence(v)        = cadence0 * sqrt(max(v, stand_ramp) / v0)            cycles/s
+    u                 = phase (left), (phase - 0.5) % 1 (right)             since touchdown
+    contact           = u < liftoff                  (both feet down at v = 0)
+    heel / toe down   = u < heel_off / foot_flat <= u < liftoff
+    contact_weight(v) = min(v / stand_ramp, 1)
 """
 
 from __future__ import annotations
@@ -19,71 +22,93 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import torch
 
-TABLE = "reference_table.npz"
-_QUAT_FIELDS = ("pelvis_quat", "foot_quat", "body_quat")
-_BOOL_FIELDS = ("contact", "heel_contact", "toe_contact")
+_QUAT_FIELDS = ("pelvis_quat", "body_quat")
+_TABLE_FIELDS = ("joint_pos", "joint_vel", "pelvis_pos", "pelvis_quat", "pelvis_lin_vel",
+                 "pelvis_ang_vel", "body_pos", "body_quat")
+_STILL = 1e-6  # m/s: at or below this the robot stands (both feet down)
 
 
 class Reference:
-    def __init__(self, path: str | Path):
-        path = Path(path)
-        if path.is_dir():
-            path = path / TABLE
-        with np.load(path) as data:
-            self.data = {k: data[k] for k in data.files}
-        self.speeds = self.data["speeds"].astype(np.float64)
-        self.phases = self.data["phase"].astype(np.float64)
-        self.joint_names = [str(n) for n in self.data["joint_names"]]
-        self.body_names = [str(n) for n in self.data["body_names"]]
-        self.fields = [k for k, v in self.data.items()
-                       if v.ndim >= 2 and v.shape[:2] == (len(self.speeds), len(self.phases))]
+    def __init__(self, path: str | Path, device: str | torch.device = "cpu"):
+        with np.load(path) as d:
+            data = {k: d[k] for k in d.files}
+        self.device = torch.device(device)
+        t = lambda a: torch.as_tensor(a, dtype=torch.float32, device=self.device)  # noqa: E731
+        self.table = {k: t(data[k]) for k in _TABLE_FIELDS}
+        self.speeds, self.phases = t(data["speeds"]), t(data["phase"])
+        self.v0, self.cadence0 = float(data["v0"]), float(data["cadence0"])
+        self.stand_ramp = float(data["stand_ramp"])
+        # timing is authored to 4 decimals; undo float32's 0.6 -> 0.6000000238
+        self.liftoff, self.foot_flat, self.heel_off = (
+            round(float(data[k]), 6) for k in ("liftoff", "foot_flat", "heel_off"))
+        self.joint_names = [str(n) for n in data["joint_names"]]
+        self.body_names = [str(n) for n in data["body_names"]]
+        self.gait_yaml = str(data["gait_yaml"])
+        self.gait_sha256 = str(data["gait_sha256"])
 
     @property
     def speed_range(self) -> tuple[float, float]:
-        return float(self.speeds[0]), float(self.speeds[-1])
+        return 0.0, self.v0
 
-    def _speed_weights(self, v: float) -> tuple[int, int, float]:
-        v = float(np.clip(v, self.speeds[0], self.speeds[-1]))
-        j = int(np.clip(np.searchsorted(self.speeds, v) - 1, 0, len(self.speeds) - 2)) \
-            if len(self.speeds) > 1 else 0
-        if len(self.speeds) == 1:
-            return 0, 0, 0.0
-        s0, s1 = self.speeds[j], self.speeds[j + 1]
-        return j, j + 1, float((v - s0) / (s1 - s0)) if s1 > s0 else 0.0
+    def _v(self, v) -> torch.Tensor:
+        return torch.as_tensor(v, dtype=torch.float32, device=self.device).clamp(0.0, self.v0)
 
-    def cadence(self, v: float) -> float:
+    def cadence(self, v) -> torch.Tensor:
         """Gait cycles per second at speed v (two steps per cycle)."""
-        i, j, w = self._speed_weights(v)
-        c = self.data["cadence"]
-        return float((1 - w) * c[i] + w * c[j])
+        v = self._v(v)
+        return self.cadence0 * torch.sqrt(v.clamp(min=self.stand_ramp) / self.v0)
 
-    def lookup(self, v: float, phase: float) -> dict[str, np.ndarray]:
-        """Every per-sample field at speed v and phase (cycle fraction, 0 = left touchdown)."""
-        i, j, ws = self._speed_weights(v)
-        P = len(self.phases)
-        x = (phase % 1.0) * P
-        a, b = int(x) % P, (int(x) + 1) % P
-        wp = x - int(x)
+    def contact_weight(self, v) -> torch.Tensor:
+        """How much foot contacts count at speed v: 1 from stand_ramp up, fading to 0 at 0."""
+        return (self._v(v) / self.stand_ramp).clamp(max=1.0)
+
+    def _local(self, phase) -> torch.Tensor:
+        # float64: a phase exactly on a timing boundary lands on the same side as the generator
+        ph = torch.as_tensor(phase, device=self.device).to(torch.float64) % 1.0
+        return torch.stack((ph, (ph - 0.5) % 1.0), dim=-1)  # (..., 2) [left, right]
+
+    def _still(self, v, flags: torch.Tensor) -> torch.Tensor:
+        return flags | (self._v(v) <= _STILL).unsqueeze(-1)
+
+    def contact(self, v, phase) -> torch.Tensor:
+        """(..., 2) bool: [left, right] foot on the ground."""
+        return self._still(v, self._local(phase) < self.liftoff)
+
+    def heel_contact(self, v, phase) -> torch.Tensor:
+        return self._still(v, self._local(phase) < self.heel_off)
+
+    def toe_contact(self, v, phase) -> torch.Tensor:
+        u = self._local(phase)
+        return self._still(v, (u >= self.foot_flat) & (u < self.liftoff))
+
+    def lookup(self, v, phase) -> dict[str, torch.Tensor]:
+        """Every table field at speed v and phase (both (N,) or scalars)."""
+        v, ph = torch.broadcast_tensors(
+            self._v(v), torch.as_tensor(phase, dtype=torch.float32, device=self.device) % 1.0)
+        batch = v.shape
+        v, ph = v.reshape(-1), ph.reshape(-1)
+        S, P = len(self.speeds), len(self.phases)
+        i0 = (torch.searchsorted(self.speeds, v.contiguous(), right=True) - 1).clamp(0, max(S - 2, 0))
+        i1 = (i0 + 1).clamp(max=S - 1)
+        gap = self.speeds[i1] - self.speeds[i0]
+        ws = torch.where(gap > 0, (v - self.speeds[i0]) / gap.clamp(min=1e-9),
+                         torch.zeros_like(v))
+        x = ph * P
+        j0 = x.floor().long() % P
+        j1 = (j0 + 1) % P
+        wp = x - x.floor()
         out = {}
-        for k in self.fields:
-            arr = self.data[k]
-            if k in _BOOL_FIELDS:
-                si = i if ws < 0.5 else j
-                out[k] = arr[si, a if wp < 0.5 else b].copy()
-                continue
-            corners = ((arr[i, a], (1 - ws) * (1 - wp)), (arr[i, b], (1 - ws) * wp),
-                       (arr[j, a], ws * (1 - wp)), (arr[j, b], ws * wp))
+        for k, arr in self.table.items():
+            c00, c01, c10, c11 = arr[i0, j0], arr[i0, j1], arr[i1, j0], arr[i1, j1]
+            shape = (-1,) + (1,) * (c00.dim() - 1)
+            a, b = ws.reshape(shape), wp.reshape(shape)
+            if k in _QUAT_FIELDS:  # same hemisphere as c00, blend, normalise
+                c01, c10, c11 = (torch.where((c * c00).sum(-1, keepdim=True) < 0, -c, c)
+                                 for c in (c01, c10, c11))
+            val = (1 - a) * ((1 - b) * c00 + b * c01) + a * ((1 - b) * c10 + b * c11)
             if k in _QUAT_FIELDS:
-                ref = corners[0][0]
-                acc = np.zeros_like(ref, dtype=np.float64)
-                for q, w in corners:
-                    sign = np.sign(np.sum(q * ref, axis=-1, keepdims=True))
-                    sign[sign == 0] = 1.0
-                    acc += w * sign * q
-                out[k] = acc / np.linalg.norm(acc, axis=-1, keepdims=True)
-            else:
-                out[k] = sum(w * c.astype(np.float64) for c, w in corners)
-        out["phase"] = np.array(phase % 1.0)
-        out["speed"] = np.array(float(np.clip(v, *self.speed_range)))
+                val = val / val.norm(dim=-1, keepdim=True)
+            out[k] = val.reshape(batch + val.shape[1:])
         return out

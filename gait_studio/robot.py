@@ -185,6 +185,18 @@ class Robot:
     def neutral_pelvis(self) -> np.ndarray:
         return np.array([0.0, 0.0, NEUTRAL_PELVIS_Z, 0.0, 0.0, 0.0])
 
+    def standing_pose(self) -> tuple[np.ndarray, np.ndarray]:
+        """(pelvis, joints): the neutral pose with both soles level and resting on the floor
+        (mjlab's spawn pose leaves them ~3 mm up and 0.3° toe-down), i.e. exactly what the
+        foot lock makes of it -- so standing still is the limit of the slowest steps."""
+        p, j = self.neutral_pelvis(), self.neutral_joints()
+        d = self.fk(self.qpos_from_pose(p, j))
+        for s in ("left", "right"):
+            j[JOINT_NAMES.index(f"{s}_ankle_pitch_joint")] -= self.sole_pitch_world(d, s)
+        d = self.fk(self.qpos_from_pose(p, j))
+        p[2] -= np.mean([self.foot_pivot_world(d, s, "flat")[2] for s in ("left", "right")])
+        return p, j
+
     def qpos_from_pose(self, pelvis: np.ndarray, joints: np.ndarray,
                        base_x: float = 0.0) -> np.ndarray:
         """pelvis = (dx, y, z, roll, pitch, yaw); world pelvis x = base_x + dx."""

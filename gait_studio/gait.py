@@ -15,7 +15,9 @@ import yaml
 
 from gait_studio.g1 import JOINT_NAMES, NUM_JOINTS, PELVIS_FIELDS, ROBOT_ID
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2: one motion (`motion:`); 1 (`anchors:`, several speeds) still loads
+MOTION = "walk"  # the motion's id inside the editor
+WALK_SPEED = 0.7  # m/s: loading a version 1 file keeps its motion nearest this
 STEP_SPAN = 0.5  # symmetric gaits author phases in [0, 0.5)
 PHASE_EPS = 1e-6
 
@@ -77,9 +79,9 @@ class Timing:
 
 @dataclasses.dataclass
 class Anchor:
-    """One authored motion. `speed` is the speed its poses walk at (the editor matches it to
-    how fast the planted feet move back); `name` is only a stable id inside the file. Speeds
-    between motions are interpolated (engine Stage B)."""
+    """The authored motion. `speed` is the speed its poses walk at (the editor matches it to
+    how fast the planted feet move back); every other speed is generated from it
+    (engine.motion_at_speed). `name` is only an id inside the editor."""
 
     name: str
     speed: float  # m/s
@@ -125,6 +127,10 @@ class Gait:
     symmetric: bool = True
     robot: str = ROBOT_ID
     schema_version: int = SCHEMA_VERSION
+
+    @property
+    def motion(self) -> Anchor:
+        return self.anchors[0]
 
     def anchor(self, name: str) -> Anchor:
         for a in self.anchors:
@@ -280,16 +286,9 @@ def validate(g: Gait) -> None:
     if g.robot != ROBOT_ID:
         _fail(f"unsupported robot {g.robot!r} (expected {ROBOT_ID!r})")
     if not g.symmetric:
-        _fail("asymmetric gaits are not supported in v1 (symmetric must be true)")
-    if not g.anchors:
-        _fail("gait needs at least one anchor")
-    names = [a.name for a in g.anchors]
-    if len(set(names)) != len(names):
-        _fail(f"anchor names must be unique: {names}")
-    speeds = [a.speed for a in g.anchors]
-    if any(b < a for a, b in zip(speeds, speeds[1:])):
-        _fail("motions must be listed slowest first: " + ", ".join(speed_title(v)
-                                                                     for v in speeds))
+        _fail("asymmetric gaits are not supported (symmetric must be true)")
+    if len(g.anchors) != 1:
+        _fail(f"a gait holds exactly one motion, got {len(g.anchors)}")
     for a in g.anchors:
         w = f"motion at {a.title}"
         if a.speed < 0:
@@ -323,28 +322,25 @@ def _r(x: float) -> float:
 
 
 def to_dict(g: Gait) -> dict:
+    a = g.motion
     return {
         "schema_version": g.schema_version,
         "robot": g.robot,
         "symmetric": g.symmetric,
-        "anchors": [
-            {
-                "name": a.name,
-                "speed": _r(a.speed),
-                "cadence": _r(a.cadence),
-                "timing": {f: _r(getattr(a.timing, f)) for f in _TIMING_FIELDS},
-                "keyframes": [
-                    {
-                        "phase": _r(k.phase),
-                        "label": k.label,
-                        "pelvis": {f: _r(v) for f, v in zip(PELVIS_FIELDS, k.pelvis)},
-                        "joints": {n: _r(v) for n, v in zip(JOINT_NAMES, k.joints)},
-                    }
-                    for k in a.sorted_keyframes()
-                ],
-            }
-            for a in g.anchors
-        ],
+        "motion": {
+            "speed": _r(a.speed),
+            "cadence": _r(a.cadence),
+            "timing": {f: _r(getattr(a.timing, f)) for f in _TIMING_FIELDS},
+            "keyframes": [
+                {
+                    "phase": _r(k.phase),
+                    "label": k.label,
+                    "pelvis": {f: _r(v) for f, v in zip(PELVIS_FIELDS, k.pelvis)},
+                    "joints": {n: _r(v) for n, v in zip(JOINT_NAMES, k.joints)},
+                }
+                for k in a.sorted_keyframes()
+            ],
+        },
     }
 
 
@@ -359,40 +355,46 @@ def _check_keys(d: dict, allowed: set[str], required: set[str], where: str) -> N
         _fail(f"{where}: missing field(s) {sorted(missing)}")
 
 
-def from_dict(d: dict) -> Gait:
-    top = {"schema_version", "robot", "symmetric", "anchors"}
-    _check_keys(d, top, top, "gait")
-    anchors = []
-    for i, ad in enumerate(d["anchors"]):
-        w = f"anchors[{i}]"
-        akeys = {"name", "speed", "cadence", "timing", "keyframes"}
-        _check_keys(ad, akeys, akeys - {"name"}, w)  # name optional: an id, made if missing
-        _check_keys(ad["timing"], set(_TIMING_FIELDS), set(_TIMING_FIELDS), f"{w}.timing")
-        kfs = []
-        for j, kd in enumerate(ad["keyframes"]):
-            kw = f"{w}.keyframes[{j}]"
-            _check_keys(kd, {"phase", "label", "pelvis", "joints"}, {"phase", "pelvis", "joints"},
-                        kw)
-            _check_keys(kd["pelvis"], set(PELVIS_FIELDS), set(PELVIS_FIELDS), f"{kw}.pelvis")
-            _check_keys(kd["joints"], set(JOINT_NAMES), set(JOINT_NAMES), f"{kw}.joints")
-            kfs.append(Keyframe(
-                phase=float(kd["phase"]),
-                label=str(kd.get("label", "")),
-                pelvis=np.array([float(kd["pelvis"][f]) for f in PELVIS_FIELDS]),
-                joints=np.array([float(kd["joints"][n]) for n in JOINT_NAMES]),
-            ))
-        anchors.append(Anchor(
-            name=str(ad["name"]) if "name" in ad else new_anchor_name(
-                {a.name for a in anchors}, float(ad["speed"])),
-            speed=float(ad["speed"]),
-            cadence=float(ad["cadence"]),
-            timing=Timing(**{f: float(ad["timing"][f]) for f in _TIMING_FIELDS}),
-            keyframes=kfs,
+def _motion_from_dict(ad: dict, w: str) -> Anchor:
+    akeys = {"speed", "cadence", "timing", "keyframes"}
+    _check_keys(ad, akeys | {"name"}, akeys, w)
+    _check_keys(ad["timing"], set(_TIMING_FIELDS), set(_TIMING_FIELDS), f"{w}.timing")
+    kfs = []
+    for j, kd in enumerate(ad["keyframes"]):
+        kw = f"{w}.keyframes[{j}]"
+        _check_keys(kd, {"phase", "label", "pelvis", "joints"}, {"phase", "pelvis", "joints"}, kw)
+        _check_keys(kd["pelvis"], set(PELVIS_FIELDS), set(PELVIS_FIELDS), f"{kw}.pelvis")
+        _check_keys(kd["joints"], set(JOINT_NAMES), set(JOINT_NAMES), f"{kw}.joints")
+        kfs.append(Keyframe(
+            phase=float(kd["phase"]),
+            label=str(kd.get("label", "")),
+            pelvis=np.array([float(kd["pelvis"][f]) for f in PELVIS_FIELDS]),
+            joints=np.array([float(kd["joints"][n]) for n in JOINT_NAMES]),
         ))
-    for i, a in enumerate(anchors):
-        a.created = i  # file order: of two motions at one speed, the first is the older
-    g = Gait(anchors=anchors, symmetric=bool(d["symmetric"]), robot=str(d["robot"]),
-             schema_version=int(d["schema_version"]))
+    return Anchor(name=MOTION, speed=float(ad["speed"]), cadence=float(ad["cadence"]),
+                  timing=Timing(**{f: float(ad["timing"][f]) for f in _TIMING_FIELDS}),
+                  keyframes=kfs)
+
+
+def from_dict(d: dict) -> Gait:
+    """Version 2 (`motion:`), or version 1 (`anchors:`, motions at several speeds): its
+    motion nearest WALK_SPEED is kept (the one Gait Studio edits; the others were unused)."""
+    if not isinstance(d, dict):
+        _fail("gait: expected a mapping")
+    if d.get("schema_version") == 1:
+        top = {"schema_version", "robot", "symmetric", "anchors"}
+        _check_keys(d, top, top, "gait")
+        if not d["anchors"]:
+            _fail("gait needs at least one motion")
+        motions = [_motion_from_dict(ad, f"anchors[{i}]") for i, ad in enumerate(d["anchors"])]
+        motion = min(motions, key=lambda a: abs(a.speed - WALK_SPEED))
+    else:
+        top = {"schema_version", "robot", "symmetric", "motion"}
+        _check_keys(d, top, top, "gait")
+        if d["schema_version"] != SCHEMA_VERSION:
+            _fail(f"unsupported schema_version {d['schema_version']} (expected {SCHEMA_VERSION})")
+        motion = _motion_from_dict(d["motion"], "motion")
+    g = Gait(anchors=[motion], symmetric=bool(d["symmetric"]), robot=str(d["robot"]))
     validate(g)
     return g
 

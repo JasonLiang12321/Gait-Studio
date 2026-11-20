@@ -16,7 +16,7 @@ def default_dict():
 
 def test_roundtrip(default_dict):
     g = G.from_dict(default_dict)
-    assert [a.name for a in g.anchors] == ["in_place", "slow", "walk"]
+    assert [a.name for a in g.anchors] == ["walk"] and g.motion.speed > 0.5
     g2 = G.loads(G.dumps(g))
     assert G.dumps(g2) == G.dumps(g)
     assert g2.sha256() == g.sha256()
@@ -40,22 +40,33 @@ def _broken(default_dict, mutate):
 
 
 @pytest.mark.parametrize("mutate", [
-    lambda d: d["anchors"][0]["keyframes"][0].update(phase=0.5),
-    lambda d: d["anchors"][0]["keyframes"][1].update(phase=0.0),
-    lambda d: d["anchors"][0]["keyframes"][0]["joints"].pop("left_knee_joint"),
-    lambda d: d["anchors"][0]["keyframes"][0]["joints"].update(bogus_joint=0.0),
-    lambda d: d["anchors"][0].update(colour="red"),
-    lambda d: d["anchors"][2].update(speed=0.1),  # motions must be listed slowest first
-    lambda d: d["anchors"][2]["timing"].update(liftoff=0.45),
-    lambda d: d["anchors"][2]["timing"].update(foot_flat=0.5),
-    lambda d: d["anchors"][2]["timing"].update(foot_flat=0.0),  # heel strike needs foot_flat
+    lambda d: d["motion"]["keyframes"][0].update(phase=0.5),
+    lambda d: d["motion"]["keyframes"][1].update(phase=0.0),
+    lambda d: d["motion"]["keyframes"][0]["joints"].pop("left_knee_joint"),
+    lambda d: d["motion"]["keyframes"][0]["joints"].update(bogus_joint=0.0),
+    lambda d: d["motion"].update(colour="red"),
+    lambda d: d["motion"]["timing"].update(liftoff=0.45),
+    lambda d: d["motion"]["timing"].update(foot_flat=0.5),
+    lambda d: d["motion"]["timing"].update(foot_flat=0.0),  # heel strike needs foot_flat
     lambda d: d.update(symmetric=False),
-    lambda d: d.update(schema_version=2),
-    lambda d: d["anchors"][0].update(keyframes=[]),
-    lambda d: d["anchors"][1].update(name="walk"),
+    lambda d: d.update(schema_version=3),
+    lambda d: d["motion"].update(keyframes=[]),
+    lambda d: d.update(anchors=[]),
 ])
 def test_validation_errors(default_dict, mutate):
     _broken(default_dict, mutate)
+
+
+def test_version_1_files_load_their_walking_motion(default_dict):
+    """Old files held motions at several speeds; the one Gait Studio edited (nearest
+    0.7 m/s) is kept and saves as version 2."""
+    m = default_dict["motion"]
+    slow = copy.deepcopy(m) | {"name": "slow", "speed": 0.35}
+    old = {"schema_version": 1, "robot": default_dict["robot"], "symmetric": True,
+           "anchors": [slow, copy.deepcopy(m) | {"name": "walk"}]}
+    g = G.from_dict(old)
+    assert [a.name for a in g.anchors] == ["walk"] and g.motion.speed == m["speed"]
+    assert yaml.safe_load(G.dumps(g)) == default_dict
 
 
 T = Timing(liftoff=0.6, foot_flat=0.06, heel_off=0.42, heel_strike_angle=0.15, toe_off_angle=0.3)
