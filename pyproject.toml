@@ -10,6 +10,8 @@ dependencies = [
     "numpy",
     "scipy>=1.15",
     "pyyaml>=6",
+    # rsl_rl 5.4 passes wandb.Settings(start_method=...), which wandb 0.29+ rejects
+    "wandb>=0.22.3,<0.29",
 ]
 
 [dependency-groups]
@@ -17,6 +19,10 @@ dev = ["pytest>=8", "ruff"]
 
 [project.scripts]
 gait-studio = "gait_studio.app:main"
+gait-train = "gait_studio.rl.cli:train"
+gait-play = "gait_studio.rl.cli:play"
+gait-eval = "gait_studio.rl.evaluate:main"
+gait-teleop = "gait_studio.rl.teleop:main"
 
 [build-system]
 requires = ["hatchling"]

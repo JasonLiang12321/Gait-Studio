@@ -17,6 +17,7 @@ Open the printed URL (default http://localhost:8080).
 - [A worked lookup](#a-worked-lookup)
 - [Suggested training setup](#suggested-training-setup)
 - [The gait file](#the-gait-file-gaityaml)
+- [Training](#training)
 - [Limits](#limits)
 - [Code map](#code-map)
 
@@ -334,11 +335,57 @@ is kept, and they save as schema 2.
 
 ---
 
+## Training
+
+`gait_studio/rl/` trains a G1 locomotion controller in the style of an export, with mjlab
+(MuJoCo Warp + rsl_rl PPO), then drives it from the keyboard. Training needs an NVIDIA GPU.
+Device and environment count are options, not fixed (`--gpu-ids`, `--env.scene.num-envs`).
+
+```
+uv run gait-train  --reference exports/my_walk.npz [--agent.max-iterations 10000 ...]
+uv run gait-eval   --reference exports/my_walk.npz [--checkpoint PATH]
+uv run gait-teleop --reference exports/my_walk.npz [--checkpoint PATH]
+uv run gait-play   --reference exports/my_walk.npz --viewer viser --checkpoint-file PATH
+```
+
+- **gait-train:** everything after `--reference` goes to mjlab's `train` unchanged. Logs and
+  checkpoints go to `logs/rsl_rl/gait_style_<export>/`. Metrics go to wandb, project
+  `gait-style`, tagged with the export's name and fingerprint (`--agent.logger tensorboard`
+  for offline).
+- **gait-eval:** rolls a checkpoint (default: the newest for that export) out at fixed
+  commands and prints, per speed band, the achieved speed and turn, falls, the style error
+  (joint degrees, key-body cm, pelvis height, contact match) and standing foot drift.
+  The table is also saved as JSON beside the checkpoint.
+- **gait-teleop:** one robot in the browser viewer, camera following it, keyboard in
+  control:
+
+  | Key | Does |
+  |---|---|
+  | ↑ / W | speed + 0.05 m/s per press (kept, like cruise control; up to v0) |
+  | ↓ / S | speed − 0.05 m/s per press (down to 0: stands still) |
+  | ← / A, → / D | turn left / right while held (0.5 rad/s) |
+  | Space | stop |
+
+  The robot eases into a new speed at 0.5 m/s². The Twist panel's sliders show and also
+  set the command. The blue ghost is the reference the robot was trained to match.
+
+### What the controller learns
+
+| Step | Adds |
+|---|---|
+| 1 | task from mjlab's G1 flat velocity task: forward speed 0..v0 (from the export), turning ±0.5 rad/s, 20 % standing still; mjlab's gait-shaping rewards left out; its pushes, noise and randomisation kept (for a real G1 later) |
+| 2 | `gait` command: per-robot phase clock and reference target (speed eased in at 0.5 m/s²), phase observed as sin/cos, ghost robot and contact markers in the viewer |
+| 3 | style rewards (`style_rewards.py`): joints, key bodies, pelvis height and tilt, contacts; 10 % turn-in-place commands, during which the legs are free and the upper body keeps its style; hip yaw free while turning |
+| 4 | `gait-eval` |
+| 5 | keyboard teleop (`teleop.py`) and `gait-teleop` |
+
+---
+
 ## Limits
 
-- **Forward walking only,** from 0 to the authored speed. For turning or sideways commands,
-  apply the style rewards in the robot's heading frame and let a velocity reward handle
-  direction.
+- **Forward walking and turning only,** from 0 to the authored speed, turning up to
+  ±0.5 rad/s. No sideways or backwards walking. Turning in place doesn't follow the style's
+  legs (the reference stands still at 0 m/s); the upper body keeps it.
 - **The reference is kinematic.** Feet are locked to the floor and joints are kept within
   soft limits, but balance and torques are not checked. The policy learns what's
   physically possible.

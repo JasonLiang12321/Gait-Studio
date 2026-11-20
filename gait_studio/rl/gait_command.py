@@ -1,0 +1,171 @@
+"""The "gait" command: each robot's phase clock and its reference target from the export.
+
+Per robot, every step:
+
+    v_ref  <- the commanded forward speed, rate-limited to ACCEL m/s² (a speed change
+              eases in; the reference never jumps to another stride)
+    phase  <- (phase + cadence(v_ref) * dt) % 1          random at each episode start
+    target <- Reference.lookup(v_ref, phase)              joints, pelvis, key bodies
+    ref_contact, contact_weight(v_ref), turn_in_place      for the style rewards (step 3)
+
+The command the policy observes is (sin 2π·phase, cos 2π·phase). It reads the speed /
+turn command ("twist"), so it must come after it in the command dict.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import numpy as np
+import torch
+from mjlab.managers.command_manager import CommandTerm, CommandTermCfg
+
+from gait_studio.reference import Reference
+
+if TYPE_CHECKING:
+    from mjlab.envs.manager_based_rl_env import ManagerBasedRlEnv
+    from mjlab.viewer.debug_visualizer import DebugVisualizer
+
+ACCEL = 0.5  # m/s²: how fast the reference speed follows the command
+TURN_SPEED = 0.3  # m/s: below this a turn command counts as turning in place ...
+TURN_RATE = 0.2  # rad/s: ... fully from this yaw rate up
+_FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
+
+
+def _yaw_quat(yaw: torch.Tensor) -> torch.Tensor:
+    h = 0.5 * yaw
+    z = torch.zeros_like(h)
+    return torch.stack((torch.cos(h), z, z, torch.sin(h)), dim=-1)
+
+
+def _quat_mul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    aw, ax, ay, az = a.unbind(-1)
+    bw, bx, by, bz = b.unbind(-1)
+    return torch.stack((aw * bw - ax * bx - ay * by - az * bz,
+                        aw * bx + ax * bw + ay * bz - az * by,
+                        aw * by - ax * bz + ay * bw + az * bx,
+                        aw * bz + ax * by - ay * bx + az * bw), dim=-1)
+
+
+class GaitCommand(CommandTerm):
+    cfg: GaitCommandCfg
+
+    def __init__(self, cfg: GaitCommandCfg, env: ManagerBasedRlEnv):
+        super().__init__(cfg, env)
+        self.ref = Reference(cfg.reference, device=self.device)
+        self.robot = env.scene[cfg.entity_name]
+        n = self.num_envs
+        self.phase = torch.zeros(n, device=self.device)
+        self.v_ref = torch.zeros(n, device=self.device)
+        self._dt: float | torch.Tensor = 0.0
+        self.target: dict[str, torch.Tensor] = {}
+        self.ref_contact = torch.zeros(n, 2, dtype=torch.bool, device=self.device)
+        self.contact_weight = torch.zeros(n, device=self.device)
+        self.turn_in_place = torch.zeros(n, device=self.device)
+        self._ghost_model = None
+        self._lookup()
+
+    # -- command interface -------------------------------------------------------------------
+
+    @property
+    def command(self) -> torch.Tensor:
+        a = 2 * math.pi * self.phase
+        return torch.stack((torch.sin(a), torch.cos(a)), dim=-1)
+
+    def compute(self, dt, env_ids=None) -> None:
+        self._dt = dt  # (scalar, or per env: 0 for robots reset this step)
+        super().compute(dt, env_ids)
+
+    def _update_metrics(self) -> None:
+        pass
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        # Only at episode start (the resampling time is longer than any episode): a random
+        # point in the cycle, and the reference starts from standing, like the robot.
+        self.phase[env_ids] = torch.rand(len(env_ids), device=self.device)
+        self.v_ref[env_ids] = 0.0
+
+    def _update_command(self, env_ids: torch.Tensor | None) -> None:
+        twist = self._env.command_manager.get_command(self.cfg.twist_command)
+        dt = 0.0 if env_ids is not None else self._dt  # reset path: no time passes
+        if not isinstance(dt, torch.Tensor):
+            dt = torch.full_like(self.v_ref, float(dt))
+        want = twist[:, 0].clamp(0.0, self.ref.v0)
+        step = ACCEL * dt
+        self.v_ref = self.v_ref + torch.maximum(torch.minimum(want - self.v_ref, step), -step)
+        self.phase = (self.phase + self.ref.cadence(self.v_ref) * dt) % 1.0
+        slow = 1.0 - (self.v_ref / TURN_SPEED).clamp(max=1.0)
+        self.turn_in_place = slow * (twist[:, 2].abs() / TURN_RATE).clamp(max=1.0)
+        self._lookup()
+
+    def _lookup(self) -> None:
+        self.target = self.ref.lookup(self.v_ref, self.phase)
+        self.ref_contact = self.ref.contact(self.v_ref, self.phase)
+        self.contact_weight = self.ref.contact_weight(self.v_ref)
+
+    def travel_heading(self) -> torch.Tensor:
+        """(N,) the direction each robot travels: its pelvis heading minus the reference's
+        own pelvis yaw at this phase (a style's hip twist is not a change of direction)."""
+        q = self.target["pelvis_quat"]
+        w, x, y, z = q.unbind(-1)
+        ref_yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        return self.robot.data.heading_w - ref_yaw
+
+    # -- ghost ---------------------------------------------------------------------------------
+
+    def ghost_qpos(self, env_id: int) -> np.ndarray:
+        """The reference pose drawn at this robot: its spot and heading, the reference's
+        height, tilt and joint angles."""
+        mj = self._env.sim.mj_model
+        idx = self.robot.indexing
+        q = np.zeros(mj.nq)
+        heading = self.travel_heading()[env_id:env_id + 1]
+        root = self.robot.data.root_link_pos_w[env_id]
+        quat = _quat_mul(_yaw_quat(heading), self.target["pelvis_quat"][env_id:env_id + 1])[0]
+        free = idx.free_joint_q_adr.cpu().numpy()
+        q[free[0:2]] = root[:2].cpu().numpy()
+        q[free[2]] = float(self.target["pelvis_pos"][env_id, 2])
+        q[free[3:7]] = quat.cpu().numpy()
+        names = list(self.robot.joint_names)
+        cols = [self.ref.joint_names.index(n) for n in names]
+        q[idx.joint_q_adr.cpu().numpy()] = self.target["joint_pos"][env_id, cols].cpu().numpy()
+        return q
+
+    def _debug_vis_impl(self, visualizer: DebugVisualizer) -> None:
+        envs = visualizer.get_env_indices(self.num_envs)
+        if not envs:
+            return
+        if self._ghost_model is None:
+            m = copy.deepcopy(self._env.sim.mj_model)
+            for g in range(m.ngeom):  # visual geoms only, tinted
+                if m.geom_contype[g] != 0 or m.geom_conaffinity[g] != 0:
+                    m.geom_rgba[g, 3] = 0
+                else:
+                    m.geom_rgba[g] = self.cfg.ghost_color
+            self._ghost_model = m
+        feet = [self.robot.body_names.index(n) for n in _FEET]
+        for e in envs:
+            visualizer.add_ghost_mesh(self.ghost_qpos(e), model=self._ghost_model,
+                                      label=f"gait_ghost_{e}")
+            for k, b in enumerate(feet):  # reference contact under each foot
+                p = self.robot.data.body_link_pos_w[e, b].cpu().numpy().copy()
+                p[2] = 0.01
+                down = bool(self.ref_contact[e, k])
+                visualizer.add_sphere(p, 0.03, (0.1, 0.8, 0.2, 0.9) if down
+                                      else (0.6, 0.6, 0.6, 0.4), label=f"gait_contact_{e}_{k}")
+
+
+@dataclass(kw_only=True)
+class GaitCommandCfg(CommandTermCfg):
+    reference: str
+    """The export (.npz) from Gait Studio."""
+    entity_name: str = "robot"
+    twist_command: str = "twist"
+    resampling_time_range: tuple[float, float] = (1e9, 1e9)  # only at episode start
+    ghost_color: tuple[float, float, float, float] = (0.35, 0.6, 1.0, 0.45)
+
+    def build(self, env: ManagerBasedRlEnv) -> GaitCommand:
+        return GaitCommand(self, env)
