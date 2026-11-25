@@ -307,3 +307,295 @@ def test_teleop_play_config(reference):
     from gait_studio.rl.task import register
     assert load_env_cfg(register(reference), play=True).commands["twist"].teleop is False
     assert load_env_cfg(register(reference, teleop=True), play=True).commands["twist"].teleop
+
+
+# -- step 6: trust rewards ---------------------------------------------------------------------
+
+
+def test_trust_terms_registered(reference):
+    from gait_studio.rl.task import STYLE_REWARDS, TRUST_REWARDS, env_cfg
+    cfg = env_cfg(reference)
+    assert set(TRUST_REWARDS) <= set(cfg.rewards) and set(STYLE_REWARDS) <= set(cfg.rewards)
+    heaviest_style = max(w for _, w, _ in STYLE_REWARDS.values())
+    for name in ("trust_standing_still", "trust_no_slip", "trust_no_drift", "trust_no_veer"):
+        assert cfg.rewards[name].weight >= heaviest_style, name  # trust first
+
+
+def _kept(env, n, **kw):
+    """Step n times; the robots not reset meanwhile (zero actions: some fall, and a reset
+    robot gets a fresh random command and phase for that step)."""
+    age = env.episode_length_buf.clone()
+    _step(env, n, **kw)
+    kept = env.episode_length_buf == age + n
+    assert bool(kept.any())
+    return kept
+
+
+def _trust(env, name):
+    """Evaluate a trust term through the reward manager's own instance (class terms keep
+    state)."""
+    rm = env.reward_manager
+    cfg = rm._term_cfgs[rm._term_names.index(name)]
+    return cfg.func(env, **cfg.params)
+
+
+def test_clock_holds_while_standing(env):
+    g = env.command_manager.get_term("gait")
+    _step(env, 150, vx=0.0)  # v_ref back to 0
+    p = g.phase.clone()
+    kept = _kept(env, 20, vx=0.0)
+    assert bool((g.phase == p)[kept].all())  # still robot, still clock
+    kept = _kept(env, 1, vx=0.0, wz=0.5)
+    assert bool((g.phase != p)[kept].all())  # turning in place keeps time
+    _step(env, 150, vx=0.0)
+    p = g.phase.clone()
+    kept = _kept(env, 1, vx=0.4)
+    assert bool((g.phase != p)[kept].all())  # starts the moment it is told to walk
+
+
+def test_standing_still(env):
+    import torch
+    g = env.command_manager.get_term("gait")
+    _step(env, 150, vx=0.0)
+    _hold(env, 0.0, 0.0)
+    r = g.robot
+    q = r.data.joint_pos.clone()
+    r.write_joint_state_to_sim(q, torch.zeros_like(q))
+    env.sim.forward()
+    assert float(_trust(env, "trust_standing_still").min()) > 0.99
+    qd = torch.zeros_like(q)
+    qd[:, 12:] = 0.2  # arms / waist moving at 0.2 rad/s (about what step 3 does)
+    r.write_joint_state_to_sim(q, qd)
+    env.sim.forward()
+    assert float(_trust(env, "trust_standing_still").max()) < 0.2
+    _hold(env, 0.3, 0.0)  # told to walk: not judged
+    assert float(_trust(env, "trust_standing_still").min()) == 1.0
+
+
+def test_no_slip(env):
+    import torch
+    from gait_studio.rl.trust_rewards import no_slip
+    g = env.command_manager.get_term("gait")
+    _step(env, 150, vx=0.0)
+    down = (env.scene["feet_ground_contact"].data.found > 0).all(-1)  # (zero actions:
+    assert bool(down.any())  # some robots may have fallen; judge those with both feet down)
+    r = g.robot
+    q = r.data.joint_pos.clone()
+    r.write_joint_state_to_sim(q, torch.zeros_like(q))
+    v = torch.zeros(env.num_envs, 6, device=env.device)
+    r.write_root_link_velocity_to_sim(v)
+    env.sim.forward()
+    assert float(no_slip(env, "gait", "feet_ground_contact", std=0.1)[down].min()) > 0.95
+    v[:, 1] = 0.1  # the whole robot sliding sideways at 10 cm/s, feet on the ground
+    r.write_root_link_velocity_to_sim(v)
+    env.sim.forward()
+    assert float(no_slip(env, "gait", "feet_ground_contact", std=0.1)[down].max()) < 0.3
+
+
+def test_holds_line_averages_drift(env):
+    import torch
+    g = env.command_manager.get_term("gait")
+    _step(env, 150, vx=0.0)
+    term = env.reward_manager._term_cfgs[env.reward_manager._term_names.index("trust_no_drift")]
+    term.func.reset()
+    import math
+    side = torch.zeros(env.num_envs, device=env.device)
+    n = int(1.0 / env.step_dt)
+    v = torch.zeros(env.num_envs, 6, device=env.device)
+    vals = []
+    for k in range(4 * n):  # a style's sway: ±10 cm/s, one stride per second
+        h = g.travel_heading()
+        s = 0.1 * math.sin(2 * math.pi * k * env.step_dt)
+        v[:, 0], v[:, 1] = -torch.sin(h) * s, torch.cos(h) * s
+        g.robot.write_root_link_velocity_to_sim(v)
+        env.sim.forward()
+        vals.append(_trust(env, "trust_no_drift"))
+    assert float(torch.stack(vals[2 * n:]).min()) > 0.9  # sway is not drift
+    term.func.reset()
+    for _ in range(4 * n):  # a steady 5 cm/s crab: drift
+        h = g.travel_heading()
+        v[:, 0], v[:, 1] = -torch.sin(h) * 0.05, torch.cos(h) * 0.05
+        g.robot.write_root_link_velocity_to_sim(v)
+        env.sim.forward()
+        side = _trust(env, "trust_no_drift")
+    assert float(side.max()) < 0.2
+    term.func.reset()
+    assert float(term.func.avg.abs().max()) == 0.0
+
+
+def test_turn_steps(env):
+    import torch
+    g = env.command_manager.get_term("gait")
+    _step(env, 150, vx=0.0)
+    kept = _kept(env, 1, vx=0.0)
+    assert float(_trust(env, "trust_turn_steps")[kept].max()) == 0.0  # standing: no turn
+    kept = _kept(env, 1, vx=0.0, wz=0.5)
+    found = env.scene["feet_ground_contact"].data.found > 0
+    want = g.ref.contact(torch.full_like(g.v_ref, g.ref.stand_ramp), g.phase)
+    assert not bool(want.all())  # some phases want a foot in the air
+    torch.testing.assert_close(_trust(env, "trust_turn_steps")[kept],
+                               (found == want).float().mean(-1)[kept])
+
+
+def test_eval_table_trust_columns():
+    from gait_studio.rl.evaluate import table
+    row = {"command": "stand", "speed_cmd": 0.0, "turn_cmd": 0.0, "speed": 0.0, "turn": 0.0,
+           "falls": 0, "legs_deg": 1.0, "upper_deg": 1.0, "bodies_cm": 1.0, "height_cm": 0.5,
+           "contacts_pct": None, "feet_cm": 0.3, "slip_cms": 0.4, "drift_cms": 1.7,
+           "veer_degs": 0.25, "still_degs": 3.44}
+    t = table([row])
+    assert "slip cm/s" in t and "1.7" in t and "0.25" in t and "3.44" in t
+
+
+# -- step 7: no dragging feet ------------------------------------------------------------------
+
+
+def test_step7_terms_registered(reference):
+    from gait_studio.rl.task import STYLE_REWARDS, TRUST_REWARDS, TRUST_REWARDS_7, env_cfg
+    cfg = env_cfg(reference)
+    assert set(TRUST_REWARDS) | set(TRUST_REWARDS_7) <= set(cfg.rewards)  # step 6 kept
+    assert cfg.rewards["trust_no_drag"].weight < 0
+    assert cfg.rewards["trust_lifts_on_time"].weight < 0
+    heaviest_style = max(w for _, w, _ in STYLE_REWARDS.values())
+    assert cfg.rewards["trust_tracks_speed"].weight >= heaviest_style  # trust first
+    assert cfg.rewards["trust_tracks_speed"].params["axis"] == "speed"
+
+
+def test_reference_clearance(reference):
+    import numpy as np
+
+    from gait_studio.reference import Reference
+    from gait_studio.rl.trust_rewards import LIFT, reference_clearance
+    c = reference_clearance(str(reference))
+    ref = Reference(reference)
+    assert c.shape == (len(ref.speeds), len(ref.phases), 2) and c.min() == 0.0
+    assert c[0].max() < 0.005  # standing: both feet on the floor
+    top = len(ref.speeds) - 1
+    flags = ref.contact(np.full(len(ref.phases), ref.v0, dtype=np.float32),
+                        ref.phases).numpy()
+    assert c[top][flags].max() < 0.01  # planted per the reference: on the floor
+    assert c[top][~flags].max() > 0.05  # and the swing clears it
+    assert (c[top] >= LIFT).any(axis=0).all()  # each foot is clearly up at some phase
+
+
+def test_lifts_on_time(env):
+    from gait_studio.rl.trust_rewards import LIFT, _clearance, lifts_on_time
+    g = env.command_manager.get_term("gait")
+    _step(env, 150, vx=0.0)
+    kept = _kept(env, 1, vx=0.0)
+    assert float(lifts_on_time(env, "gait", "feet_ground_contact")[kept].max()) == 0.0
+    _step(env, 150, vx=g.ref.v0)
+    on = env.scene["feet_ground_contact"].data.found > 0
+    want = (on & (_clearance(g) >= LIFT)).float().sum(-1)
+    assert bool((lifts_on_time(env, "gait", "feet_ground_contact") == want).all())
+    assert float(_clearance(g).max()) > LIFT  # walking: some feet should be up
+
+
+def test_no_drag_is_linear(env):
+    import torch
+    from gait_studio.rl.trust_rewards import no_drag
+    g = env.command_manager.get_term("gait")
+    _step(env, 150, vx=0.0)
+    down = (env.scene["feet_ground_contact"].data.found > 0).all(-1)
+    assert bool(down.any())
+    r = g.robot
+    q = r.data.joint_pos.clone()
+    r.write_joint_state_to_sim(q, torch.zeros_like(q))
+    v = torch.zeros(env.num_envs, 6, device=env.device)
+    r.write_root_link_velocity_to_sim(v)
+    env.sim.forward()
+    assert float(no_drag(env, "gait", "feet_ground_contact")[down].max()) < 0.005
+    out = []
+    for s in (0.05, 0.3):  # both feet sliding sideways
+        v[:, 1] = s
+        r.write_root_link_velocity_to_sim(v)
+        env.sim.forward()
+        out.append(no_drag(env, "gait", "feet_ground_contact")[down])
+    torch.testing.assert_close(out[0], torch.full_like(out[0], 0.1), atol=0.01, rtol=0)
+    torch.testing.assert_close(out[1], torch.full_like(out[1], 0.6), atol=0.03, rtol=0)
+
+
+def test_tracks_speed(env):
+    import torch
+    g = env.command_manager.get_term("gait")
+    _step(env, 30, vx=0.2)
+    g.v_ref[:] = 0.2  # (zero actions: robots fall and reset, so set it; no env.step below)
+    term = env.reward_manager._term_cfgs[env.reward_manager._term_names.index("trust_tracks_speed")]
+    n = int(4.0 / env.step_dt)
+    v = torch.zeros(env.num_envs, 6, device=env.device)
+    for fwd, check in ((0.2, lambda r: r.min() > 0.95), (0.0, lambda r: r.max() < 0.05)):
+        term.func.reset()
+        for _ in range(n):
+            _hold(env, 0.2, 0.0)
+            h = g.travel_heading()
+            v[:, 0], v[:, 1] = torch.cos(h) * fwd, torch.sin(h) * fwd
+            g.robot.write_root_link_velocity_to_sim(v)
+            env.sim.forward()
+            r = _trust(env, "trust_tracks_speed")
+        assert bool(check(r)), (fwd, r)
+
+
+def test_eval_table_per_step_columns():
+    from gait_studio.rl.evaluate import _per_step, table
+    import torch
+    one = lambda x: torch.tensor([float(x)])  # noqa: E731
+    cols = _per_step("walk", one(4), one(0.06), one(1), one(0.2))
+    assert cols == {"slide_cm_step": 1.5, "slide_over2_pct": 25.0, "late_s_step": 0.05}
+    assert _per_step("stand", one(0), one(0), one(0), one(0))["slide_cm_step"] is None
+    row = {"command": "walk", "speed_cmd": 0.2, "turn_cmd": 0.0, "speed": 0.2, "turn": 0.0,
+           "falls": 0, "legs_deg": 1.0, "upper_deg": 1.0, "bodies_cm": 1.0, "height_cm": 0.5,
+           "contacts_pct": 90, "feet_cm": None, "slip_cms": 0.4, "drift_cms": 1.7,
+           "veer_degs": 0.25, "still_degs": None, **cols}
+    t = table([row])
+    assert "slide cm/step" in t and "1.50" in t and "late s/step" in t and "0.05" in t
+
+
+# -- step 7b: wide twins -----------------------------------------------------------------------
+
+
+def test_step7b_terms_registered(reference):
+    from gait_studio.rl.task import TRUST_REWARDS, TRUST_REWARDS_7B, env_cfg
+    cfg = env_cfg(reference)
+    assert set(TRUST_REWARDS_7B) <= set(cfg.rewards)
+    for twin, tight in (("trust_no_drift_wide", "trust_no_drift"),
+                        ("trust_no_veer_wide", "trust_no_veer"),
+                        ("trust_standing_still_wide", "trust_standing_still")):
+        a, b = cfg.rewards[twin], cfg.rewards[tight]
+        assert a.func is b.func or a.func.__name__ == b.func.__name__
+        assert a.weight > 0 and a.params["std"] >= 3 * b.params["std"]  # same term, wider
+    assert cfg.rewards["trust_stands_planted"].weight < 0
+
+
+def test_penalties_are_bounded(reference):
+    """A penalty that can grow without bound makes falling pay (step 7b)."""
+    from gait_studio.rl.task import TRUST_REWARDS_7, TRUST_REWARDS_7B
+    worst = {"no_drag": 2 * 0.5, "lifts_on_time": 2.0, "stands_planted": 2.0}
+    total = 0.0
+    for func, w, _ in [*TRUST_REWARDS_7.values(), *TRUST_REWARDS_7B.values()]:
+        if w < 0:
+            total += -w * worst[func]
+    assert total <= 12.0
+
+
+def test_no_drag_is_capped(env):
+    import torch
+    from gait_studio.rl.trust_rewards import no_drag
+    g = env.command_manager.get_term("gait")
+    _step(env, 150, vx=0.0)
+    down = (env.scene["feet_ground_contact"].data.found > 0).all(-1)
+    assert bool(down.any())
+    v = torch.zeros(env.num_envs, 6, device=env.device)
+    v[:, 1] = 3.0
+    g.robot.write_root_link_velocity_to_sim(v)
+    env.sim.forward()
+    assert float(no_drag(env, "gait", "feet_ground_contact")[down].max()) <= 1.0 + 1e-6
+
+
+def test_planted_standing(env):
+    g = env.command_manager.get_term("gait")
+    _step(env, 150, vx=0.0)
+    _hold(env, 0.0, 0.0)
+    off = (env.scene["feet_ground_contact"].data.found == 0).float().sum(-1)
+    assert bool((_trust(env, "trust_stands_planted") == off).all())
+    _hold(env, 0.3, 0.0)  # told to walk: not judged
+    assert float(_trust(env, "trust_stands_planted").max()) == 0.0

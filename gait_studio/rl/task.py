@@ -7,6 +7,10 @@ them in a later step, which only adds terms.
 
 Step 2: the reference ("gait" command: phase clock, target pose, ghost), phase observed.
 Step 3: style rewards (style_rewards.py) and a share of turn-in-place commands.
+Step 6: trust rewards (trust_rewards.py): no slip, no drift / veering, still when standing,
+stepped turns. Weighted to win over style where they conflict.
+Step 7: no dragging feet at low speed: linear no-drag, lift on time, track slow speeds.
+Step 7b: wide twins for drift, veer and standing still (their kernels had saturated).
 
 Device and environment count are not fixed here: training runs on whatever mjlab picks
 (`--gpu-ids`, CPU when no GPU is visible) with `--env.scene.num-envs` environments.
@@ -22,13 +26,13 @@ from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.managers.observation_manager import ObservationTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.rl import RslRlOnPolicyRunnerCfg
-from mjlab.tasks.velocity import mdp
 from mjlab.tasks.registry import register_mjlab_task
+from mjlab.tasks.velocity import mdp
 from mjlab.tasks.velocity.config.g1.env_cfgs import unitree_g1_flat_env_cfg
 from mjlab.tasks.velocity.config.g1.rl_cfg import unitree_g1_ppo_runner_cfg
 from mjlab.tasks.velocity.mdp import UniformVelocityCommandCfg
 
-from gait_studio.rl import style_rewards
+from gait_studio.rl import style_rewards, trust_rewards
 from gait_studio.rl.gait_command import GaitCommandCfg
 from gait_studio.rl.velocity_command import StyleVelocityCommandCfg
 
@@ -52,6 +56,36 @@ STYLE_REWARDS = {
     "style_pelvis_height": ("pelvis_height", 0.5, {"std": 0.05}),  # m
     "style_pelvis_tilt": ("pelvis_tilt", 0.5, {"std": 0.2}),  # gravity-vector difference
     "style_contacts": ("foot_contact", 0.5, {"sensor_name": "feet_ground_contact"}),
+}
+
+# Step 6: trust rewards (trust_rewards.py). Trust comes first: each weighs as much as the
+# heaviest style term, so where they conflict the style gives way.
+TRUST_REWARDS = {
+    "trust_standing_still": ("standing_still", 1.0, {"std": 0.05}),  # rad/s, every joint
+    "trust_no_slip": ("no_slip", 1.0, {"sensor_name": "feet_ground_contact", "std": 0.1}),  # m/s
+    "trust_no_drift": ("holds_line", 1.0, {"axis": "side", "std": 0.03}),  # m/s, ~1 s average
+    "trust_no_veer": ("holds_line", 1.0, {"axis": "yaw", "std": 0.05}),  # rad/s, ~1 s average
+    "trust_turn_steps": ("turn_steps", 0.5, {"sensor_name": "feet_ground_contact"}),
+}
+
+# Step 7: the step-6 policy dragged its feet at low speed (late liftoff, ~2 cm slide per
+# step at 0.2 m/s, shuffling at 0.012 m/s when told 0.1). Penalties are linear so that a
+# drag never saturates; the averaged speed term stops "stand instead of walk slowly".
+TRUST_REWARDS_7 = {
+    "trust_no_drag": ("no_drag", -5.0, {"sensor_name": "feet_ground_contact"}),  # per m/s
+    "trust_lifts_on_time": ("lifts_on_time", -2.0, {"sensor_name": "feet_ground_contact"}),
+    "trust_tracks_speed": ("holds_line", 1.0, {"axis": "speed", "std": 0.05}),  # m/s, ~1 s
+}
+
+# Step 7b: a step-7 fine-tune crabbed right (~5 cm/s at 0.4 m/s) and marched in place when
+# told to stand -- the tight drift / veer / stillness kernels had saturated. Wide twins keep
+# a gradient far from the target and stay positive (unbounded linear penalties made falling
+# pay). Standing on both feet is a bounded count.
+TRUST_REWARDS_7B = {
+    "trust_no_drift_wide": ("holds_line", 1.0, {"axis": "side", "std": 0.15}),  # m/s
+    "trust_no_veer_wide": ("holds_line", 1.0, {"axis": "yaw", "std": 0.25}),  # rad/s
+    "trust_standing_still_wide": ("standing_still", 1.0, {"std": 0.5}),  # rad/s
+    "trust_stands_planted": ("stands_planted", -1.0, {"sensor_name": "feet_ground_contact"}),
 }
 
 
@@ -97,6 +131,21 @@ def env_cfg(reference: str | Path, play: bool = False) -> ManagerBasedRlEnvCfg:
     twist.rel_turn_in_place_envs = TURN_IN_PLACE_SHARE
     for name, (func, weight, params) in STYLE_REWARDS.items():
         cfg.rewards[name] = RewardTermCfg(func=getattr(style_rewards, func), weight=weight,
+                                          params={"command_name": "gait", **params})
+
+    # Step 6: trust -- do exactly what is commanded: no slip, drift, veering or fidgeting.
+    for name, (func, weight, params) in TRUST_REWARDS.items():
+        cfg.rewards[name] = RewardTermCfg(func=getattr(trust_rewards, func), weight=weight,
+                                          params={"command_name": "gait", **params})
+
+    # Step 7: no dragging feet -- lift on time, never slide, walk as slowly as told.
+    for name, (func, weight, params) in TRUST_REWARDS_7.items():
+        cfg.rewards[name] = RewardTermCfg(func=getattr(trust_rewards, func), weight=weight,
+                                          params={"command_name": "gait", **params})
+
+    # Step 7b: wide twins of the drift / veer / stillness kernels, both feet down standing.
+    for name, (func, weight, params) in TRUST_REWARDS_7B.items():
+        cfg.rewards[name] = RewardTermCfg(func=getattr(trust_rewards, func), weight=weight,
                                           params={"command_name": "gait", **params})
     return cfg
 

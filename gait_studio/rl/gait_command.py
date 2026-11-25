@@ -4,7 +4,8 @@ Per robot, every step:
 
     v_ref  <- the commanded forward speed, rate-limited to ACCEL m/s² (a speed change
               eases in; the reference never jumps to another stride)
-    phase  <- (phase + cadence(v_ref) * dt) % 1          random at each episode start
+    phase  <- (phase + cadence(v_ref) * dt) % 1          random at each episode start;
+              held while standing (v_ref 0, no turn: step 6, nothing to time)
     target <- Reference.lookup(v_ref, phase)              joints, pelvis, key bodies
     ref_contact, contact_weight(v_ref), turn_in_place      for the style rewards (step 3)
 
@@ -96,7 +97,10 @@ class GaitCommand(CommandTerm):
         want = twist[:, 0].clamp(0.0, self.ref.v0)
         step = ACCEL * dt
         self.v_ref = self.v_ref + torch.maximum(torch.minimum(want - self.v_ref, step), -step)
-        self.phase = (self.phase + self.ref.cadence(self.v_ref) * dt) % 1.0
+        rate = self.ref.cadence(self.v_ref)
+        if self.cfg.hold_clock_when_standing:  # step 6: a still clock for a still robot
+            rate = rate * ((self.v_ref > 0) | (twist[:, 2] != 0)).float()
+        self.phase = (self.phase + rate * dt) % 1.0
         slow = 1.0 - (self.v_ref / TURN_SPEED).clamp(max=1.0)
         self.turn_in_place = slow * (twist[:, 2].abs() / TURN_RATE).clamp(max=1.0)
         self._lookup()
@@ -166,6 +170,9 @@ class GaitCommandCfg(CommandTermCfg):
     twist_command: str = "twist"
     resampling_time_range: tuple[float, float] = (1e9, 1e9)  # only at episode start
     ghost_color: tuple[float, float, float, float] = (0.35, 0.6, 1.0, 0.45)
+    hold_clock_when_standing: bool = True
+    """Step 6: the phase stops while standing (speed 0, no turn), so the observed clock
+    gives the policy nothing to move to."""
 
     def build(self, env: ManagerBasedRlEnv) -> GaitCommand:
         return GaitCommand(self, env)
