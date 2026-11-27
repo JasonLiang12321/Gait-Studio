@@ -239,9 +239,22 @@ def test_generated_speeds_walk_at_their_speed(robot, v):
     d = tr.diagnostics
     assert abs(d.step_speed - v) < 0.01 and d.warnings() == []
     assert tr.cadence < a.cadence if v < a.speed else tr.cadence > a.cadence
-    arms = slice(15, 29)  # style kept: arms, waist and pelvis are the authored ones
-    np.testing.assert_allclose(tr.joint_pos[:, arms],
-                               anchor_trajectory(robot, a).joint_pos[:, arms], atol=1e-6)
+    # style kept: arms are the authored ones, re-timed to the speed's contact timing (slower
+    # steps stay down longer; each pose keeps its place relative to the contact events)
+    from gait_studio.engine import anchor_signals, retime
+    arms = slice(15, 29)
+    sig = retime(anchor_signals(robot, a), tr.timing)
+    want = np.clip(np.array([sig.joints(ph) for ph in tr.phase]), *robot.soft_range.T)
+    np.testing.assert_allclose(tr.joint_pos[:, arms], want[:, arms], atol=1e-6)
+    if v < a.speed:
+        assert tr.timing.liftoff > a.timing.liftoff  # stays down longer
+    from gait_studio.engine import SWING_EXP
+    swing = (1 - tr.timing.liftoff) / tr.cadence
+    if v < a.speed and tr.timing.liftoff < 0.8:  # slower, below the cap: the swing grows
+        # with the step time, but less (faster: the authored timing, never less time down)
+        want = (1 - a.timing.liftoff) / a.cadence * (a.cadence / tr.cadence) ** SWING_EXP
+        assert abs(swing - want) < 1e-6
+        assert swing < 1 / tr.cadence * (1 - a.timing.liftoff)  # (a smaller share)
 
 
 def test_generated_at_own_speed_is_the_motion(robot):
@@ -256,7 +269,13 @@ def test_slow_speeds_fade_into_standing(robot, v):
     from gait_studio.engine import motion_at_speed
     tr = motion_at_speed(robot, GAIT.anchor("walk"), v)
     d = tr.diagnostics
-    assert abs(d.step_speed - v) < 0.005 and d.warnings() == []
+    assert abs(d.step_speed - v) < 0.005
+    if v == 0.0:
+        assert d.warnings() == []
+    else:  # stepping: the weight shift stays in full while the legs fade, so the planted
+        # feet need the foot lock (as the app and the export use) not to slide sideways
+        assert motion_at_speed(robot, GAIT.anchor("walk"), v, plant_feet=True
+                               ).diagnostics.slip.max() < 1e-3
     if v == 0.0:
         np.testing.assert_allclose(tr.joint_pos, np.tile(robot.standing_pose()[1], (len(tr.joint_pos), 1)))
 
@@ -293,3 +312,21 @@ def test_top_speed(robot):
     assert a.speed < top8 < top and why8 == "joints"
     assert np.abs(motion_at_speed(robot, a, top8).joint_vel).max() <= 8.0
     assert np.abs(motion_at_speed(robot, a, top8 + 0.05).joint_vel).max() > 8.0
+
+
+def test_slow_timing_is_human_and_smooth(robot):
+    """Slower: a foot stays down a little longer (60 % -> ~65 % at half the step rate, as
+    people), the swing is not faster than the old fixed-duty rule's by more than its shorter
+    share, the contact events land exactly, and a minimum foot lift holds when feet are
+    locked."""
+    from gait_studio.engine import MIN_FOOT_LIFT, _retime_map, motion_at_speed, timing_at
+    a = GAIT.anchor("walk")
+    t = timing_at(a, 0.3)
+    assert a.timing.liftoff < t.liftoff < 0.7
+    f = _retime_map(t, a.timing)
+    for new, old in ((0.0, 0.0), (t.liftoff - 0.5, a.timing.liftoff - 0.5), (0.5, 0.5),
+                     (t.liftoff, a.timing.liftoff)):
+        assert abs(f(new) - old) < 1e-6
+    tr = motion_at_speed(robot, a, 0.12, plant_feet=True)
+    lift = tr.foot_pos[:, 0, 2].max() - tr.foot_pos[:, 0, 2].min()
+    assert lift >= MIN_FOOT_LIFT - 2e-3

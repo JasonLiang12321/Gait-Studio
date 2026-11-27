@@ -516,6 +516,16 @@ def solve_trajectory(robot: Robot, sig: Signals, num_samples: int = NUM_SAMPLES,
     lift = np.zeros((P, 2))
     data = robot.new_data()
     prev_legs: np.ndarray | None = None
+    # minimum foot lift: how far each swing's sole rises above where it stands, topped up to
+    # MIN_FOOT_LIFT by a smooth bump (sin^2: no jump in speed at liftoff or touchdown)
+    bump = {}
+    for side in SIDES:
+        zs = [(planner.foot(side, ph)[0].pos[2], planner.foot(side, ph)[1]) for ph in phases]
+        ground = min(z for z, c in zs if c.in_contact) if any(c.in_contact for _, c in zs) else 0.0
+        top = max((z for z, c in zs if not c.in_contact), default=ground)
+        # (full from LIFT_FULL; stepping in place -- speed 0 here -- in full too)
+        scale = 1.0 if sig.speed <= 1e-9 else min(1.0, sig.speed / LIFT_FULL)
+        bump[side] = max(0.0, MIN_FOOT_LIFT * scale - (top - ground))
 
     for i, ph in enumerate(phases):
         base_x = sig.stride * ph
@@ -525,6 +535,11 @@ def solve_trajectory(robot: Robot, sig: Signals, num_samples: int = NUM_SAMPLES,
         for k, side in enumerate(SIDES):
             fp, c = planner.foot(side, ph)
             if not c.in_contact:
+                if bump[side] > 0:
+                    lo = sig.timing.liftoff
+                    sw = (c.local_phase - lo) / (1.0 - lo)
+                    fp = FootPose(fp.pos + np.array([0, 0, bump[side] * np.sin(np.pi * sw) ** 2]),
+                                  fp.rpy)
                 fp, lift[i, k] = lift_above_floor(robot, side, fp)
             res = ik.solve_foot(qpos, side, "sole", fp.pos, quat_from_rpy(*fp.rpy), iters=60,
                                 tol=1e-7)
@@ -574,6 +589,12 @@ def matched_speed(robot: Robot, anchor: Anchor) -> float:
 MIN_STRIDE_SPEED = 0.05  # m/s: slower authored motions have no stride to scale
 MAX_SPEED_FACTOR = 2.5  # the top speed is searched up to this times the authored speed
 STAND_RAMP = 0.3  # m/s: below this the steps fade into standing still at 0 m/s
+MAX_DUTY = 0.8  # share of the cycle a foot may stay down at the slowest steps
+SWING_EXP = 0.65  # swing time ~ cycle time ** SWING_EXP when slower (people: 0.6-0.7)
+MIN_FOOT_LIFT = 0.06  # m: the swinging sole rises at least this much (planted-feet motion)
+LIFT_FULL = 0.1  # m/s: ... from this speed (less below it, none standing: no jump at 0)
+SWAY = 1  # index of the pelvis' side-to-side position (dx, y, z, roll, pitch, yaw)
+SWAY_FULL = 0.02  # m/s: the side-to-side weight shift is in full from here (0 standing)
 
 
 def cadence_at(anchor: Anchor, v: float, stand_still: bool = True) -> float:
@@ -593,13 +614,106 @@ def cadence_at(anchor: Anchor, v: float, stand_still: bool = True) -> float:
     return anchor.cadence * max(float(np.sqrt(max(v, 0.0) / anchor.speed)), 0.5)
 
 
+def timing_at(anchor: Anchor, v: float) -> Timing:
+    """The contact timing at speed v, slower the way people walk slower: the swing takes
+    longer, but less than the whole step does, so a foot stays down a larger share of the
+    cycle (more time on both feet):
+
+        swing_time(v) = swing_time0 * (cycle(v) / cycle0) ** SWING_EXP
+        liftoff(v)    = 1 - swing_time(v) / cycle(v)      (authored liftoff .. MAX_DUTY)
+
+    With SWING_EXP 0.65 a 60 % duty at the authored speed becomes 65 % at half the step rate,
+    as for people. (Keeping the swing's duration -- SWING_EXP 0 -- made slow feet-down look
+    overdone and every slow swing as fast as the fastest, a 10 rad/s knee at 0.3 m/s.)
+    Faster than authored: the authored timing. Heel-off and foot-flat move with the re-timed
+    cycle (`retime`). The longer stand on one foot gets more sway (`sway_gain`)."""
+    t = anchor.timing
+    if anchor.speed < MIN_STRIDE_SPEED:
+        return t
+    rate = cadence_at(anchor, v, stand_still=False)  # (the generated motion's own rate)
+    ratio = anchor.cadence / rate  # cycle(v) / cycle0
+    swing = (1.0 - t.liftoff) * ratio ** SWING_EXP  # in authored cycles... per new cycle:
+    lo = min(max(1.0 - swing / ratio, t.liftoff), max(MAX_DUTY, t.liftoff))
+    if abs(lo - t.liftoff) < 1e-9:
+        return t
+    new = dataclasses.replace(t, liftoff=float(lo))
+    back = _retime_map(new, t, inverse=True)  # authored phase -> re-timed phase
+    return dataclasses.replace(new, foot_flat=float(back(t.foot_flat)),
+                               heel_off=float(back(t.heel_off)))
+
+
+def sway_gain(anchor: Anchor, timing: Timing, cadence: float, height: float) -> float:
+    """How much more side-to-side sway a longer stand on one foot needs, relative to the
+    authored motion's: the inverted pendulum's excursion 1 - 1 / cosh(omega T / 2) for T on
+    one foot (the other foot's swing), omega = sqrt(g / pelvis height). Keeps the authored
+    sway's share of what balance needs at every speed."""
+    om = np.sqrt(9.81 / max(height, 0.3))
+    t0 = (1.0 - anchor.timing.liftoff) / anchor.cadence
+    t1 = (1.0 - timing.liftoff) / cadence
+    need = lambda t: 1.0 - 1.0 / np.cosh(om * t / 2.0)  # noqa: E731
+    return float(need(t1) / need(t0))
+
+
+RETIME_BLEND = 0.04  # cycles: half-width of the smooth join in playback rate at each event
+
+
+def _retime_map(new: Timing, old: Timing, inverse: bool = False) -> Callable[[float], float]:
+    """Smooth, monotone phase map (re-timed -> authored; `inverse`: authored -> re-timed)
+    taking each contact event of `new` to the same event of `old`: left touchdown 0, right
+    liftoff liftoff - 0.5, right touchdown 0.5, left liftoff liftoff.
+
+    Each double support plays at one steady rate and each single support at another (both
+    feet down slower, the swing at an even pace), joined by a cosine over +-RETIME_BLEND
+    around each event, symmetric so every event still lands exactly. (A single smooth wave
+    sped up mid-swing -- where the knee is fastest -- by ~25 %; a piecewise cubic by ~30 % at
+    the joins: both showed as fast-motion warnings.)"""
+    dn, do = new.liftoff - 0.5, old.liftoff - 0.5
+    tau = min(RETIME_BLEND, dn / 3, (0.5 - dn) / 3)
+    xs = np.linspace(0.0, 0.5, 4001)
+    ds = ((xs > 0) & (xs < dn)).astype(float)  # 1 in double support, 0 in single
+    for k, (a, b) in ((0.0, (0.0, 1.0)), (dn, (1.0, 0.0)), (0.5, (0.0, 1.0))):
+        near = np.abs(xs - k) < tau
+        t = (xs[near] - k + tau) / (2 * tau)  # 0..1 across the join
+        ds[near] = a + (b - a) * 0.5 * (1 - np.cos(np.pi * t))
+
+    def cum(r: np.ndarray) -> np.ndarray:
+        return np.concatenate([[0.0], np.cumsum(0.5 * (r[1:] + r[:-1]) * np.diff(xs))])
+    # rate = r_ds * ds + r_ss * (1 - ds): the two rates that put the events exactly in place
+    # (authored phase per re-timed phase; half of each join lies on either side of its event)
+    A, B = cum(ds), cum(1.0 - ds)
+    a_dn, b_dn = np.interp(dn, xs, A), np.interp(dn, xs, B)
+    r_ds, r_ss = np.linalg.solve([[a_dn, b_dn], [A[-1], B[-1]]], [do, 0.5])
+    ys = r_ds * A + r_ss * B
+    xs1, ys1 = np.concatenate([xs, xs[1:] + 0.5]), np.concatenate([ys, ys[1:] + 0.5])
+    if inverse:
+        xs1, ys1 = ys1, xs1
+
+    def f(ph: float) -> float:
+        n = np.floor(ph)
+        return float(n + np.interp(ph - n, xs1, ys1))
+    return f
+
+
+def retime(sig: Signals, timing: Timing) -> Signals:
+    """`sig` played to another contact timing: every pose keeps its place relative to the
+    contact events (Down still where the back foot lifts off, Passing at mid-swing), the time
+    between them stretched or squeezed smoothly."""
+    if abs(timing.liftoff - sig.timing.liftoff) < 1e-9:
+        return dataclasses.replace(sig, timing=timing)
+    f = _retime_map(timing, sig.timing)
+    pelvis, joints = sig.pelvis, sig.joints
+    return dataclasses.replace(sig, timing=timing, pelvis=lambda ph: pelvis(f(ph)),
+                               joints=lambda ph: joints(f(ph)))
+
+
 def stride_scale(anchor: Anchor, v: float) -> float:
     """How much longer (fore-aft) the feet travel at v than in the authored motion."""
     return (v / cadence_at(anchor, v, stand_still=False)) / anchor.stride
 
 
 def retarget_signals(robot: Robot, anchor: Anchor, v: float,
-                     num_samples: int = NUM_SAMPLES, ik: LimbIK | None = None) -> Signals:
+                     num_samples: int = NUM_SAMPLES, ik: LimbIK | None = None,
+                     in_place: bool = False) -> Signals:
     """The authored motion at another speed v, in the same style.
 
     Everything is kept (pelvis, waist, arms, foot heights and angles, the swing's shape,
@@ -608,11 +722,17 @@ def retarget_signals(robot: Robot, anchor: Anchor, v: float,
     `_stride_shift`), and the legs are re-solved with IK to put the feet there.
     The cadence follows `cadence_at`. Stance feet scaled with the stride still move back at
     exactly the new speed, so they don't slide more than in the authored motion. At v = 0
-    the motion steps in place (e.g. high knees in place)."""
-    sig = anchor_signals(robot, anchor)
-    if anchor.speed < MIN_STRIDE_SPEED or abs(v - anchor.speed) < 1e-9:
+    the motion steps in place (e.g. high knees in place).
+
+    `in_place`: v's step rate, timing and style, but no stride (the planted feet stay put):
+    stepping in place at v's rhythm (`stepping_in_place`)."""
+    sig = retime(anchor_signals(robot, anchor), timing_at(anchor, v))
+    if not in_place and (anchor.speed < MIN_STRIDE_SPEED or abs(v - anchor.speed) < 1e-9):
         return dataclasses.replace(sig, speed=float(v))
-    k = stride_scale(anchor, v)
+    # a foot that stays down longer travels further back under the body in its stance
+    k = 0.0 if in_place else stride_scale(anchor, v) * sig.timing.liftoff / anchor.timing.liftoff
+    rate = cadence_at(anchor, v, stand_still=False)
+    gain = sway_gain(anchor, sig.timing, rate, float(np.mean([kf.pelvis[2] for kf in anchor.keyframes])))
     ik = ik or LimbIK(robot)
     P = num_samples
     phases = np.arange(P) / P
@@ -628,12 +748,30 @@ def retarget_signals(robot: Robot, anchor: Anchor, v: float,
             mujoco.mju_mat2Quat(quats[i, s],
                                 data.xmat[robot.model.body(robot.foot[side].body).id])
     neutral = feet[:, :, 0].mean(axis=0)  # each foot's average fore-aft place (pelvis-relative)
-    shift = _stride_shift(anchor.timing, phases, feet[:, :, 0], neutral, k)
+    x_stance = None
+    if sig.timing.liftoff != anchor.timing.liftoff:
+        # re-timed: both feet down plays slower than one foot down, so a planted foot would
+        # move back unevenly (slide); give it its authored path -- heel-toe roll included --
+        # at an even pace through the stance (making it follow the ground exactly instead
+        # fought the roll at liftoff: a faster knee)
+        back = _retime_map(sig.timing, anchor.timing, inverse=True)
+        x_stance = np.zeros_like(feet[:, :, 0])
+        ratio = anchor.timing.liftoff / sig.timing.liftoff
+        for s_, side in enumerate(SIDES):
+            off = G.foot_offset(side)
+            u = (phases - off) % 1.0
+            psi = np.array([off + back(min(ui * ratio, 0.999999)) for ui in u]) % 1.0
+            xp = np.concatenate([phases, [1.0]])
+            x_stance[:, s_] = np.interp(psi, xp, np.concatenate([feet[:, s_, 0], feet[:1, s_, 0]]))
+    shift = _stride_shift(sig.timing, phases, feet[:, :, 0], neutral, k, x_stance)
     joints = np.zeros((P, len(JOINT_NAMES)))
     legs = robot.qpos_adr[:12]
     prev = None
+    y_mean = q_all[:, 1].mean()
+    sway_y = y_mean + gain * (q_all[:, 1] - y_mean)  # more sway for a longer one-foot stand
     for i in range(P):
         q = q_all[i].copy()
+        q[1] = sway_y[i]  # (the feet stay where the authored pose put them: IK below)
         if prev is not None:  # warm start: the previous sample's legs are a few mrad away
             q[legs] = prev + (q_all[i, legs] - q_all[i - 1, legs])
         for s, side in enumerate(SIDES):
@@ -644,26 +782,36 @@ def retarget_signals(robot: Robot, anchor: Anchor, v: float,
         prev = q[legs].copy()
         joints[i] = q[robot.qpos_adr]
     pelvis = np.array([sig.pelvis(ph) for ph in phases])
-    return Signals(float(v), cadence_at(anchor, v, stand_still=False), anchor.timing,
+    pelvis[:, SWAY] = sway_y
+    return Signals(0.0 if in_place else float(v), cadence_at(anchor, v, stand_still=False),
+                   sig.timing,
                    periodic_spline(phases, pelvis), periodic_spline(phases, joints))
 
 
 def _stride_shift(timing: Timing, phases: np.ndarray, x: np.ndarray, neutral: np.ndarray,
-                  k: float) -> np.ndarray:
+                  k: float, x_stance: np.ndarray | None = None) -> np.ndarray:
     """Fore-aft shift (P, 2) of each foot for a stride scaled by k.
 
     Planted: the foot's distance from its average place is scaled, (k - 1)(x - neutral), so
     it moves back under the body at the new speed. In the air: the swing keeps its authored
     shape (knee lift, heel kick) and is only shifted, by a cubic Hermite blend that matches
     the planted shift and its rate at liftoff and touchdown. Scaling the swing itself would
-    pull a high-knee foot back under the hip and lower the knee."""
+    pull a high-knee foot back under the hip and lower the knee.
+
+    `x_stance`: where each planted foot should be instead of `x` (before scaling), e.g. its
+    path at an even pace for a re-timed motion."""
     P = len(phases)
     dt = 1.0 / P
     out = np.zeros((P, 2))
     for s, side in enumerate(SIDES):
         stance = np.array([G.contact_state(timing, ph, side).in_contact for ph in phases])
         d = (k - 1.0) * (x[:, s] - neutral[s])
-        rate = (np.roll(d, -1) - np.roll(d, 1)) / (2 * dt)
+        if x_stance is not None:
+            d[stance] = (k * (x_stance[stance, s] - neutral[s]) + neutral[s]) - x[stance, s]
+        # rates at the swing ends from the planted side (one-sided: d may step at the edges)
+        fwd = (np.roll(d, -1) - d) / dt
+        bwd = (d - np.roll(d, 1)) / dt
+        rate = np.where(np.roll(stance, 1), bwd, fwd)
         out[stance, s] = d[stance]
         # each swing run: from the last planted sample before it to the first one after it
         swing = np.flatnonzero(~stance)
@@ -686,11 +834,17 @@ def _stride_shift(timing: Timing, phases: np.ndarray, x: np.ndarray, neutral: np
     return out
 
 
-def standing_signals(robot: Robot, sig: Signals, w: float) -> Signals:
-    """`sig` faded toward the robot's standing pose: w = 1 is `sig`, w = 0 stands still."""
+def standing_signals(robot: Robot, sig: Signals, w: float, sway: float | None = None
+                     ) -> Signals:
+    """`sig` faded toward the robot's standing pose: w = 1 is `sig`, w = 0 stands still.
+    `sway`: the pelvis' side-to-side weight shift faded by this instead (still stepping: each
+    step needs the weight over the foot that stays down, however short the step)."""
     stand_p, stand_j = robot.standing_pose()
+    wp = np.full(6, w)
+    if sway is not None:
+        wp[SWAY] = max(w, sway)
     return dataclasses.replace(
-        sig, pelvis=lambda ph: stand_p + w * (sig.pelvis(ph) - stand_p),
+        sig, pelvis=lambda ph: stand_p + wp * (sig.pelvis(ph) - stand_p),
         joints=lambda ph: stand_j + w * (sig.joints(ph) - stand_j))
 
 
@@ -702,14 +856,17 @@ def motion_at_speed(robot: Robot, anchor: Anchor, v: float, num_samples: int = N
 
     `stand_still`: at 0 m/s the robot stands still (the robot's standing pose) instead of
     stepping in place. Below STAND_RAMP the steps fade into it: the motion generated at the
-    ramp speed, blended toward standing by v / ramp, at the ramp's step rate."""
+    ramp speed (its timing, `timing_at`), blended toward standing by v / ramp, at the ramp's
+    step rate -- except the side-to-side weight shift, which every step needs in full (fading
+    it with the steps left 0.4 cm of sway at 0.05 m/s for 0.4 s on one foot: unbalanced)."""
     ramp = min(STAND_RAMP, anchor.speed)
     if not stand_still or ramp < MIN_STRIDE_SPEED or v >= ramp:
         return solve_trajectory(robot, retarget_signals(robot, anchor, v, num_samples, ik),
                                 num_samples, ik, plant_feet)
     base = retarget_signals(robot, anchor, ramp, num_samples, ik)
     w = v / ramp
-    sig = dataclasses.replace(standing_signals(robot, base, w), speed=float(v))
+    sway = min(1.0, v / SWAY_FULL)  # in full from SWAY_FULL: 0 m/s stays the smooth limit
+    sig = dataclasses.replace(standing_signals(robot, base, w, sway=sway), speed=float(v))
     # The feet's heel-toe roll fades with the steps (at 0 m/s both feet stay flat).
     t = sig.timing
     sig = dataclasses.replace(sig, timing=dataclasses.replace(
@@ -722,6 +879,25 @@ def motion_at_speed(robot: Robot, anchor: Anchor, v: float, num_samples: int = N
     # The step rate stays the ramp's (`cadence_at`); the blend shortens the planted feet's
     # travel to about v / ramp of it (joint blending isn't exactly linear in foot position:
     # a few mm per cycle, which the foot lock absorbs).
+    return solve_trajectory(robot, sig, num_samples, ik, plant_feet)
+
+
+IN_PLACE_STYLE = 0.5  # stepping in place (turning): this much of the walk's style
+
+
+def stepping_in_place(robot: Robot, anchor: Anchor, num_samples: int = NUM_SAMPLES,
+                      ik: LimbIK | None = None, plant_feet: bool = True) -> Trajectory:
+    """The walk stepping in place, for turning in place: the slowest steps' rhythm and timing
+    (STAND_RAMP's: the clock a robot told to turn in place runs at), no stride, half the
+    style (IN_PLACE_STYLE: people turning on the spot take small, calm steps), the
+    side-to-side weight shift in full (each step needs it). Speed 0.
+
+    Step 9: with the standing pose as the target while turning in place, policies never found
+    stepping turns (they stood, both feet down); the usual recipes make stepping the default
+    (a phase clock that always steps) or pay it directly whenever a turn is commanded."""
+    ramp = min(STAND_RAMP, anchor.speed)
+    base = retarget_signals(robot, anchor, ramp, num_samples, ik, in_place=True)
+    sig = standing_signals(robot, base, IN_PLACE_STYLE, sway=1.0)
     return solve_trajectory(robot, sig, num_samples, ik, plant_feet)
 
 

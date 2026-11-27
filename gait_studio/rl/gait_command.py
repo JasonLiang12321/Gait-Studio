@@ -108,6 +108,21 @@ class GaitCommand(CommandTerm):
     def _lookup(self) -> None:
         self.target = self.ref.lookup(self.v_ref, self.phase)
         self.ref_contact = self.ref.contact(self.v_ref, self.phase)
+        if self.ref.in_place is not None:  # step 9: turning in place steps in place
+            t = self.turn_in_place
+            ip = self.ref.lookup_in_place(self.phase)
+            for k, val in ip.items():
+                w = t.reshape((-1,) + (1,) * (val.dim() - 1))
+                walk = self.target[k]
+                if k in ("pelvis_quat", "body_quat"):
+                    val = torch.where((val * walk).sum(-1, keepdim=True) < 0, -val, val)
+                    mix = (1 - w) * walk + w * val
+                    self.target[k] = mix / mix.norm(dim=-1, keepdim=True)
+                else:
+                    self.target[k] = (1 - w) * walk + w * val
+            self.ref_contact = torch.where((t >= 0.5)[:, None],
+                                           self.ref.contact_in_place(self.phase),
+                                           self.ref_contact)
         self.contact_weight = self.ref.contact_weight(self.v_ref)
 
     def travel_heading(self) -> torch.Tensor:

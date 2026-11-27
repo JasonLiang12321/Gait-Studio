@@ -9,7 +9,12 @@ torch = pytest.importorskip("torch")
 
 FIELDS = {"joint_pos", "joint_vel", "pelvis_pos", "pelvis_quat", "pelvis_lin_vel",
           "pelvis_ang_vel", "body_pos", "body_quat", "speeds", "phase", "v0", "cadence0",
-          "stand_ramp", "liftoff", "foot_flat", "heel_off", "joint_names", "body_names",
+          "stand_ramp", "liftoff", "foot_flat", "heel_off", "liftoff_v", "foot_flat_v",
+          "heel_off_v", "joint_names", "body_names",
+          *(f"inplace_{k}" for k in ("joint_pos", "joint_vel", "pelvis_pos", "pelvis_quat",
+                                     "pelvis_lin_vel", "pelvis_ang_vel", "body_pos",
+                                     "body_quat")),
+          "inplace_liftoff", "inplace_cadence",
           "schema_version", "gait_yaml", "gait_sha256"}
 
 
@@ -141,3 +146,20 @@ def test_file_buttons_use_the_dialogs(robot, tmp_path, monkeypatch):
         assert app.editor.path == tmp_path / "walk.yaml"
     finally:
         app.stop()
+
+
+def test_slow_steps_stay_down_longer_in_the_reference(exported, ref):
+    """The reference's contact rule follows the engine's per-speed timing: slower steps keep
+    the swing's duration and stay down longer (engine.timing_at)."""
+    import torch
+
+    from gait_studio.engine import motion_at_speed
+    from gait_studio.robot import Robot
+    _, a = exported
+    robot = Robot.load()
+    v = float(ref.speeds[1])  # the slowest stepping row
+    tr = motion_at_speed(robot, a, v, num_samples=200, plant_feet=True)
+    assert tr.timing.liftoff > a.timing.liftoff
+    assert abs(float(ref.liftoff_at(torch.tensor(v))) - tr.timing.liftoff) < 1e-6
+    got = ref.contact(torch.full((200,), v), torch.as_tensor(tr.phase)).numpy()
+    assert (got == tr.contact).all()

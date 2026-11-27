@@ -9,8 +9,36 @@ Step 2: the reference ("gait" command: phase clock, target pose, ghost), phase o
 Step 3: style rewards (style_rewards.py) and a share of turn-in-place commands.
 Step 6: trust rewards (trust_rewards.py): no slip, no drift / veering, still when standing,
 stepped turns. Weighted to win over style where they conflict.
-Step 7: no dragging feet at low speed: linear no-drag, lift on time, track slow speeds.
-Step 7b: wide twins for drift, veer and standing still (their kernels had saturated).
+Step 8: step 6's rewards (the user's preferred gait) with its slip fixed at the cause -- foot
+contacts count fully from 0.05 m/s (not 0.3: lifting on time was nearly free at slow speed,
+so feet were dragged) and a strict no-slip companion -- and the export's step timing made a
+main term (contacts weight 2.0, counted when standing too; a wide standing-still companion):
+a policy that ignored the clock marched at speed 0 and limped at slow speed. Ground and air
+time count equally in it ("balanced"): counted plainly, a policy stood still at 0.05-0.1 m/s
+(60% for free) and stepped twice as often as the export at 0.15-0.3 m/s. Then (teleop: rhythm uneven at slow speed and turning in place, waist / arms off)
+each touchdown and liftoff is rewarded for landing on the export's moment (style_step_timing:
+the only leg term while turning in place, where the legs need no style -- turn_steps removed;
+the upper body keeps its style there, or PPO's action noise never settles), the
+strict waist, arm and pelvis-tilt companions sit beside the wide terms (strict alone paid 0
+from scratch), and step timing scores once per foot per cycle (unlimited, it was farmed by
+tapping). Plus left/right mirror symmetry
+in PPO (symmetry.py; the runner registered below) and turn tracking against the reference's
+hip twist (trust_rewards.follows_turn). Steps 7 / 7b's extra trust terms (drag penalty,
+lift-on-time, slow-speed tracking, wide twins, stand-planted) cured the slide but made the
+gait hesitant to step, jittery in contact at slow speed and the arms worse -- removed; so
+was a reaped reward set with a tolerance curriculum (steps 8b-8e), worse on trust.
+
+Step 9: a new export whose slower steps are human and balanced (engine.timing_at: a foot
+stays down a little longer, the swing a little slower, more sway for a longer stand on one
+foot; per-speed timing in the export, schema 3) and the feet's spacing scored directly
+(style_foot_spacing), and a strict turn-tracking companion (0.2 rad/s: at 0.5 alone, standing
+when told to turn paid 37 % and turning in place was given up).
+
+Step 10 (from MimicLite's tracking setup, which needs no slip penalty): the strict terms use
+the l1 kernel exp(-|e| / std), steepest at 0, so the last centimetre or degree still costs
+(the gaussian is flat there: ~1 cm of slide a step was nearly free). Strict where the look
+is -- upper body, the step's shape (hip pitch, knee), foot spacing, even steps
+(style_step_symmetry) -- loose where a robot balances: hip roll / yaw, ankles, pelvis tilt.
 
 Device and environment count are not fixed here: training runs on whatever mjlab picks
 (`--gpu-ids`, CPU when no GPU is visible) with `--env.scene.num-envs` environments.
@@ -34,6 +62,7 @@ from mjlab.tasks.velocity.mdp import UniformVelocityCommandCfg
 
 from gait_studio.rl import style_rewards, trust_rewards
 from gait_studio.rl.gait_command import GaitCommandCfg
+from gait_studio.rl.symmetry import GaitRunner
 from gait_studio.rl.velocity_command import StyleVelocityCommandCfg
 
 TASK_ID = "Gait-Style-G1"
@@ -44,50 +73,78 @@ FORWARD_SHARE = 0.2  # share of commands that walk straight (no turning)
 # mjlab gait-shaping terms: the style reference replaces them (added later, not edited in)
 GAIT_SHAPING = ("pose", "air_time", "foot_clearance", "foot_swing_height")
 WANDB_PROJECT = "gait-style"
-TURN_IN_PLACE_SHARE = 0.1  # share of commands that turn in place (speed 0, turning)
+TURN_IN_PLACE_SHARE = 0.25  # share of commands that turn in place (speed 0, turning)
+# (step 9: 0.1 -> 0.25, the usual amount -- mjlab's heading commands turn ~30 % of robots)
+# Step 8: turn tracking (mjlab's name and weight, 2.0): yaw rate vs the command plus the
+# reference's hip twist (trust_rewards.follows_turn), at a fixed tolerance.
+TURN_TRACKING = ("follows_turn", {"std": 0.5})  # rad/s
+# Step 9: a strict companion. At 0.5 rad/s tolerance, standing still when told to turn at
+# 0.5 rad/s still earned 37 % of turn tracking, and a policy stopped turning in place.
+TURN_TRACKING_STRICT = ("follows_turn", 1.0, {"std": 0.2})  # (function, weight, rad/s)
+
 # Step 3: style rewards (style_rewards.py), name -> (function, weight, params). For scale:
 # speed and turn tracking are 2.0 each, upright 1.0. Stds are each error's tolerance.
 STYLE_REWARDS = {
     "style_joints_legs": ("joint_pos", 1.0, {"group": "legs", "std": 0.25}),  # rad
+    # step 10: strict where the look is, loose where balancing happens, MimicLite's l1
+    # kernel (steepest at 0): hip pitch + knee (the step's shape) strict; hip roll / yaw and
+    # ankles (where a robot shifts weight and pressure) loose -- room for the small changes
+    # that make the generated motion physically possible
+    "style_joints_legs_shape": ("joint_pos", 1.0, {"group": "legs_shape", "std": 0.1,
+                                                   "kind": "l1"}),  # rad, mean |error|
+    "style_joints_legs_balance": ("joint_pos", 0.5, {"group": "legs_balance", "std": 0.3,
+                                                     "kind": "l1"}),  # rad
     "style_joints_upper": ("joint_pos", 0.5, {"group": "upper", "std": 0.25}),  # rad
+    # step 8: strict waist / arms companions (the 0.25 rad term over all 17 joints let the
+    # waist twist the wrong way and the wrists bend for ~2 % of it; alone, strict terms pay 0
+    # from scratch -- the wide one keeps the gradient)
+    "style_joints_waist": ("joint_pos", 0.5, {"group": "waist", "std": 0.05,
+                                              "kind": "l1"}),  # rad (step 10: l1)
+    "style_joints_arms": ("joint_pos", 1.0, {"group": "arms", "std": 0.1,
+                                             "kind": "l1"}),  # rad (step 10: l1, 0.5 -> 1)
     "style_joint_vel": ("joint_vel", 0.2, {"std": 2.0}),  # rad/s
     "style_bodies_legs": ("body_pos", 1.0, {"group": "legs", "std": 0.1}),  # m
     "style_bodies_upper": ("body_pos", 0.5, {"group": "upper", "std": 0.1}),  # m
     "style_pelvis_height": ("pelvis_height", 0.5, {"std": 0.05}),  # m
     "style_pelvis_tilt": ("pelvis_tilt", 0.5, {"std": 0.2}),  # gravity-vector difference
-    "style_contacts": ("foot_contact", 0.5, {"sensor_name": "feet_ground_contact"}),
+    # (step 10: the strict tilt twin is gone -- pelvis tilt is part of balancing: loose)
+    # step 8: the export's step timing is a main term (0.5 -> 2.0, as speed / turn tracking),
+    # counted fully from 0.05 m/s and when standing (both feet down); ground and air time
+    # weigh equally (standing still scored 60% of a walk's timing, double-time stepping 85%)
+    "style_contacts": ("foot_contact", 2.0,
+                       {"sensor_name": "feet_ground_contact", "full_from": 0.05,
+                        "standing": True, "balanced": True}),
+    # step 8: when each step lands (touchdown / liftoff vs the export's moment, in cycles):
+    # the share-of-time term above let it limp (120 ms late cost 7 %) and double-step.
+    # Also the only leg term while turning in place (no style there: just even steps).
+    "style_step_timing": ("step_timing", 1.0, {"sensor_name": "feet_ground_contact",
+                                               "std": 0.1}),  # (step 10: 2 -> 1)
+    # step 10: even steps -- each touchdown half a cycle after the other foot's -- matter
+    # most; the absolute timing (above) supports
+    "style_step_symmetry": ("step_symmetry", 2.0, {"sensor_name": "feet_ground_contact",
+                                                   "std": 0.05}),  # cycles, l1
+    # step 9: where the feet land relative to each other (width, step length) while the
+    # export has both down; strict plus a wide twin (a strict term alone pays 0 from scratch)
+    "style_foot_spacing": ("foot_spacing", 1.0, {"std": 0.03, "kind": "l1"}),  # m (step 10)
+    "style_foot_spacing_wide": ("foot_spacing", 0.5, {"std": 0.1}),  # m
 }
 
 # Step 6: trust rewards (trust_rewards.py). Trust comes first: each weighs as much as the
 # heaviest style term, so where they conflict the style gives way.
 TRUST_REWARDS = {
     "trust_standing_still": ("standing_still", 1.0, {"std": 0.05}),  # rad/s, every joint
+    # step 8: a wide companion (only when told to stand): the strict one pays ~0 to a robot
+    # marching in place, so nothing pulled it back to stillness
+    "trust_standing_still_wide": ("standing_still", 0.5, {"std": 0.5}),  # rad/s
     "trust_no_slip": ("no_slip", 1.0, {"sensor_name": "feet_ground_contact", "std": 0.1}),  # m/s
+    # step 8: a strict companion -- step 6's stance feet crept ~1 cm a step within the 0.1
+    # tolerance; the 0.1 term keeps the gradient when a slide is large
+    "trust_no_slip_strict": ("no_slip", 1.0,
+                             {"sensor_name": "feet_ground_contact", "std": 0.1,
+                              "kind": "l1"}),  # m/s, sum |v| (step 10: l1)
     "trust_no_drift": ("holds_line", 1.0, {"axis": "side", "std": 0.03}),  # m/s, ~1 s average
     "trust_no_veer": ("holds_line", 1.0, {"axis": "yaw", "std": 0.05}),  # rad/s, ~1 s average
-    "trust_turn_steps": ("turn_steps", 0.5, {"sensor_name": "feet_ground_contact"}),
 }
-
-# Step 7: the step-6 policy dragged its feet at low speed (late liftoff, ~2 cm slide per
-# step at 0.2 m/s, shuffling at 0.012 m/s when told 0.1). Penalties are linear so that a
-# drag never saturates; the averaged speed term stops "stand instead of walk slowly".
-TRUST_REWARDS_7 = {
-    "trust_no_drag": ("no_drag", -5.0, {"sensor_name": "feet_ground_contact"}),  # per m/s
-    "trust_lifts_on_time": ("lifts_on_time", -2.0, {"sensor_name": "feet_ground_contact"}),
-    "trust_tracks_speed": ("holds_line", 1.0, {"axis": "speed", "std": 0.05}),  # m/s, ~1 s
-}
-
-# Step 7b: a step-7 fine-tune crabbed right (~5 cm/s at 0.4 m/s) and marched in place when
-# told to stand -- the tight drift / veer / stillness kernels had saturated. Wide twins keep
-# a gradient far from the target and stay positive (unbounded linear penalties made falling
-# pay). Standing on both feet is a bounded count.
-TRUST_REWARDS_7B = {
-    "trust_no_drift_wide": ("holds_line", 1.0, {"axis": "side", "std": 0.15}),  # m/s
-    "trust_no_veer_wide": ("holds_line", 1.0, {"axis": "yaw", "std": 0.25}),  # rad/s
-    "trust_standing_still_wide": ("standing_still", 1.0, {"std": 0.5}),  # rad/s
-    "trust_stands_planted": ("stands_planted", -1.0, {"sensor_name": "feet_ground_contact"}),
-}
-
 
 def reference_speed(reference: str | Path) -> float:
     """v0: the top speed in an export (the command range is 0 .. v0)."""
@@ -138,15 +195,15 @@ def env_cfg(reference: str | Path, play: bool = False) -> ManagerBasedRlEnvCfg:
         cfg.rewards[name] = RewardTermCfg(func=getattr(trust_rewards, func), weight=weight,
                                           params={"command_name": "gait", **params})
 
-    # Step 7: no dragging feet -- lift on time, never slide, walk as slowly as told.
-    for name, (func, weight, params) in TRUST_REWARDS_7.items():
-        cfg.rewards[name] = RewardTermCfg(func=getattr(trust_rewards, func), weight=weight,
-                                          params={"command_name": "gait", **params})
-
-    # Step 7b: wide twins of the drift / veer / stillness kernels, both feet down standing.
-    for name, (func, weight, params) in TRUST_REWARDS_7B.items():
-        cfg.rewards[name] = RewardTermCfg(func=getattr(trust_rewards, func), weight=weight,
-                                          params={"command_name": "gait", **params})
+    # Step 8: turn tracking against the reference's own hip twist (mjlab's name and weight).
+    func, params = TURN_TRACKING
+    cfg.rewards["track_angular_velocity"] = RewardTermCfg(
+        func=getattr(trust_rewards, func), weight=cfg.rewards["track_angular_velocity"].weight,
+        params={"command_name": "gait", **params})
+    func, weight, params = TURN_TRACKING_STRICT
+    cfg.rewards["track_angular_velocity_strict"] = RewardTermCfg(
+        func=getattr(trust_rewards, func), weight=weight,
+        params={"command_name": "gait", **params})
     return cfg
 
 
@@ -172,5 +229,6 @@ def register(reference: str | Path, teleop: bool = False) -> str:
     registry._REGISTRY.pop(TASK_ID, None)
     register_mjlab_task(task_id=TASK_ID, env_cfg=env_cfg(reference),
                         play_env_cfg=play,
-                        rl_cfg=rl_cfg(reference))
+                        rl_cfg=rl_cfg(reference),
+                        runner_cls=GaitRunner)  # step 8: mirror symmetry in PPO
     return TASK_ID

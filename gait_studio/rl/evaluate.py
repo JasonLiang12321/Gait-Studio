@@ -151,7 +151,7 @@ def evaluate(reference: Path, checkpoint: Path, robots: int = 16, seconds: float
         slip_n += on.sum(-1)
         speed = d.site_lin_vel_w[:, sites, :2].norm(dim=-1)
         cur_slide += speed * on * env.step_dt
-        cur_late += on * (u >= g.ref.liftoff).float() * env.step_dt
+        cur_late += on * (u >= g.ref.liftoff_at(g.v_ref).float()[:, None]).float() * env.step_dt
         done = (u < u_prev) & (dones[:, None] == 0)  # that foot's reference touched down
         fresh = dones[:, None].bool().expand_as(done)
         step_n += done.float().sum(-1)

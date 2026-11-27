@@ -167,11 +167,10 @@ def _pose_robot_as_reference(env, yaw):
     del math
 
 
-def _style(env, name):
-    from gait_studio.rl.task import STYLE_REWARDS
-    from gait_studio.rl import style_rewards as S
-    func, _, params = STYLE_REWARDS[name]
-    return getattr(S, func)(env, command_name="gait", **params)
+def _style(env, name, **kw):
+    """A reward term as registered (its current std unless given)."""
+    cfg = env.reward_manager.get_term_cfg(name)
+    return cfg.func(env, **{**cfg.params, **kw})
 
 
 @pytest.mark.parametrize("yaw", [0.0, 1.3, -2.5])
@@ -183,7 +182,8 @@ def test_reference_pose_scores_full_style(env, yaw):
     _step(env, 60, vx=0.6)  # walking reference
     _hold(env, 0.6, 0.0)
     _pose_robot_as_reference(env, yaw)
-    for name in ("style_joints_legs", "style_joints_upper", "style_bodies_legs",
+    for name in ("style_joints_legs", "style_joints_upper", "style_joints_waist", "style_joints_arms",
+                 "style_joints_legs_shape", "style_joints_legs_balance", "style_bodies_legs",
                  "style_bodies_upper", "style_pelvis_height", "style_pelvis_tilt",
                  "style_joint_vel"):
         assert float(_style(env, name).min()) > 0.99, name
@@ -191,21 +191,41 @@ def test_reference_pose_scores_full_style(env, yaw):
     knees[:, [3, 9]] += 0.4  # bend both knees 23° more
     g.robot.write_joint_state_to_sim(knees, g.target["joint_vel"].clone())
     env.sim.forward()
-    assert float(_style(env, "style_joints_legs").max()) < 0.7
-    assert float(_style(env, "style_bodies_legs").max()) < 0.99
-    assert float(_style(env, "style_joints_upper").min()) > 0.99
+    assert float(_style(env, "style_joints_legs", std=0.25).max()) < 0.7
+    assert float(_style(env, "style_bodies_legs", std=0.1).max()) < 0.99
+    assert float(_style(env, "style_joints_waist").min()) > 0.99
+    assert float(_style(env, "style_joints_arms").min()) > 0.99
 
 
-def test_turning_in_place_relaxes_only_the_legs(env):
+def test_turning_in_place_steps_in_place(env):
+    """Turning in place (step 9): the target is the export's stepping in place -- legs, upper
+    body and alternating contacts -- and the leg style counts there."""
+    import torch
     g = env.command_manager.get_term("gait")
     _step(env, 150, vx=0.0)
     _step(env, 1, vx=0.0, wz=0.5)
     assert float(g.turn_in_place.min()) == 1.0
-    for name in ("style_joints_legs", "style_bodies_legs", "style_contacts"):
-        assert float(_style(env, name).max()) == 0.0, name
+    ip = g.ref.lookup_in_place(g.phase)
+    torch.testing.assert_close(g.target["joint_pos"], ip["joint_pos"])
+    torch.testing.assert_close(g.ref_contact, g.ref.contact_in_place(g.phase))
     _pose_robot_as_reference(env, 0.0)
-    assert float(_style(env, "style_joints_upper").min()) > 0.99
-    assert float(_style(env, "style_bodies_upper").min()) > 0.99
+    for name in ("style_joints_legs", "style_bodies_legs", "style_joints_upper",
+                 "style_bodies_upper", "style_pelvis_tilt"):
+        assert float(_style(env, name).min()) > 0.95, name
+
+
+def test_stepping_in_place_alternates():
+    """The export's stepping in place: each foot down its share of the cycle, half a cycle
+    apart, the same rhythm as the slowest walk's (the clock a turning robot runs)."""
+    import torch
+
+    from gait_studio.reference import Reference
+    ref = Reference("exports/exaggerated_walk.npz")
+    ph = torch.linspace(0, 1, 401)[:-1]
+    c = ref.contact_in_place(ph).float()
+    assert abs(float(c.mean()) - ref.in_place_liftoff) < 0.01
+    assert abs(ref.in_place_liftoff - float(ref.liftoff_at(torch.tensor(0.0)))) < 1e-3
+    assert float((c[:, 0] - c.roll(200, 0)[:, 1]).abs().max()) == 0.0  # mirror timing
 
 
 def test_turn_in_place_commands_are_sampled(reference):
@@ -312,15 +332,6 @@ def test_teleop_play_config(reference):
 # -- step 6: trust rewards ---------------------------------------------------------------------
 
 
-def test_trust_terms_registered(reference):
-    from gait_studio.rl.task import STYLE_REWARDS, TRUST_REWARDS, env_cfg
-    cfg = env_cfg(reference)
-    assert set(TRUST_REWARDS) <= set(cfg.rewards) and set(STYLE_REWARDS) <= set(cfg.rewards)
-    heaviest_style = max(w for _, w, _ in STYLE_REWARDS.values())
-    for name in ("trust_standing_still", "trust_no_slip", "trust_no_drift", "trust_no_veer"):
-        assert cfg.rewards[name].weight >= heaviest_style, name  # trust first
-
-
 def _kept(env, n, **kw):
     """Step n times; the robots not reset meanwhile (zero actions: some fall, and a reset
     robot gets a fresh random command and phase for that step)."""
@@ -331,12 +342,11 @@ def _kept(env, n, **kw):
     return kept
 
 
-def _trust(env, name):
+def _trust(env, name, **kw):
     """Evaluate a trust term through the reward manager's own instance (class terms keep
-    state)."""
-    rm = env.reward_manager
-    cfg = rm._term_cfgs[rm._term_names.index(name)]
-    return cfg.func(env, **cfg.params)
+    state); its current std unless given."""
+    cfg = env.reward_manager.get_term_cfg(name)
+    return cfg.func(env, **{**cfg.params, **kw})
 
 
 def test_clock_holds_while_standing(env):
@@ -367,7 +377,7 @@ def test_standing_still(env):
     qd[:, 12:] = 0.2  # arms / waist moving at 0.2 rad/s (about what step 3 does)
     r.write_joint_state_to_sim(q, qd)
     env.sim.forward()
-    assert float(_trust(env, "trust_standing_still").max()) < 0.2
+    assert float(_trust(env, "trust_standing_still", std=0.05).max()) < 0.2
     _hold(env, 0.3, 0.0)  # told to walk: not judged
     assert float(_trust(env, "trust_standing_still").min()) == 1.0
 
@@ -409,7 +419,7 @@ def test_holds_line_averages_drift(env):
         v[:, 0], v[:, 1] = -torch.sin(h) * s, torch.cos(h) * s
         g.robot.write_root_link_velocity_to_sim(v)
         env.sim.forward()
-        vals.append(_trust(env, "trust_no_drift"))
+        vals.append(_trust(env, "trust_no_drift", std=0.03))
     assert float(torch.stack(vals[2 * n:]).min()) > 0.9  # sway is not drift
     term.func.reset()
     for _ in range(4 * n):  # a steady 5 cm/s crab: drift
@@ -417,24 +427,10 @@ def test_holds_line_averages_drift(env):
         v[:, 0], v[:, 1] = -torch.sin(h) * 0.05, torch.cos(h) * 0.05
         g.robot.write_root_link_velocity_to_sim(v)
         env.sim.forward()
-        side = _trust(env, "trust_no_drift")
+        side = _trust(env, "trust_no_drift", std=0.03)
     assert float(side.max()) < 0.2
     term.func.reset()
     assert float(term.func.avg.abs().max()) == 0.0
-
-
-def test_turn_steps(env):
-    import torch
-    g = env.command_manager.get_term("gait")
-    _step(env, 150, vx=0.0)
-    kept = _kept(env, 1, vx=0.0)
-    assert float(_trust(env, "trust_turn_steps")[kept].max()) == 0.0  # standing: no turn
-    kept = _kept(env, 1, vx=0.0, wz=0.5)
-    found = env.scene["feet_ground_contact"].data.found > 0
-    want = g.ref.contact(torch.full_like(g.v_ref, g.ref.stand_ramp), g.phase)
-    assert not bool(want.all())  # some phases want a foot in the air
-    torch.testing.assert_close(_trust(env, "trust_turn_steps")[kept],
-                               (found == want).float().mean(-1)[kept])
 
 
 def test_eval_table_trust_columns():
@@ -447,92 +443,7 @@ def test_eval_table_trust_columns():
     assert "slip cm/s" in t and "1.7" in t and "0.25" in t and "3.44" in t
 
 
-# -- step 7: no dragging feet ------------------------------------------------------------------
-
-
-def test_step7_terms_registered(reference):
-    from gait_studio.rl.task import STYLE_REWARDS, TRUST_REWARDS, TRUST_REWARDS_7, env_cfg
-    cfg = env_cfg(reference)
-    assert set(TRUST_REWARDS) | set(TRUST_REWARDS_7) <= set(cfg.rewards)  # step 6 kept
-    assert cfg.rewards["trust_no_drag"].weight < 0
-    assert cfg.rewards["trust_lifts_on_time"].weight < 0
-    heaviest_style = max(w for _, w, _ in STYLE_REWARDS.values())
-    assert cfg.rewards["trust_tracks_speed"].weight >= heaviest_style  # trust first
-    assert cfg.rewards["trust_tracks_speed"].params["axis"] == "speed"
-
-
-def test_reference_clearance(reference):
-    import numpy as np
-
-    from gait_studio.reference import Reference
-    from gait_studio.rl.trust_rewards import LIFT, reference_clearance
-    c = reference_clearance(str(reference))
-    ref = Reference(reference)
-    assert c.shape == (len(ref.speeds), len(ref.phases), 2) and c.min() == 0.0
-    assert c[0].max() < 0.005  # standing: both feet on the floor
-    top = len(ref.speeds) - 1
-    flags = ref.contact(np.full(len(ref.phases), ref.v0, dtype=np.float32),
-                        ref.phases).numpy()
-    assert c[top][flags].max() < 0.01  # planted per the reference: on the floor
-    assert c[top][~flags].max() > 0.05  # and the swing clears it
-    assert (c[top] >= LIFT).any(axis=0).all()  # each foot is clearly up at some phase
-
-
-def test_lifts_on_time(env):
-    from gait_studio.rl.trust_rewards import LIFT, _clearance, lifts_on_time
-    g = env.command_manager.get_term("gait")
-    _step(env, 150, vx=0.0)
-    kept = _kept(env, 1, vx=0.0)
-    assert float(lifts_on_time(env, "gait", "feet_ground_contact")[kept].max()) == 0.0
-    _step(env, 150, vx=g.ref.v0)
-    on = env.scene["feet_ground_contact"].data.found > 0
-    want = (on & (_clearance(g) >= LIFT)).float().sum(-1)
-    assert bool((lifts_on_time(env, "gait", "feet_ground_contact") == want).all())
-    assert float(_clearance(g).max()) > LIFT  # walking: some feet should be up
-
-
-def test_no_drag_is_linear(env):
-    import torch
-    from gait_studio.rl.trust_rewards import no_drag
-    g = env.command_manager.get_term("gait")
-    _step(env, 150, vx=0.0)
-    down = (env.scene["feet_ground_contact"].data.found > 0).all(-1)
-    assert bool(down.any())
-    r = g.robot
-    q = r.data.joint_pos.clone()
-    r.write_joint_state_to_sim(q, torch.zeros_like(q))
-    v = torch.zeros(env.num_envs, 6, device=env.device)
-    r.write_root_link_velocity_to_sim(v)
-    env.sim.forward()
-    assert float(no_drag(env, "gait", "feet_ground_contact")[down].max()) < 0.005
-    out = []
-    for s in (0.05, 0.3):  # both feet sliding sideways
-        v[:, 1] = s
-        r.write_root_link_velocity_to_sim(v)
-        env.sim.forward()
-        out.append(no_drag(env, "gait", "feet_ground_contact")[down])
-    torch.testing.assert_close(out[0], torch.full_like(out[0], 0.1), atol=0.01, rtol=0)
-    torch.testing.assert_close(out[1], torch.full_like(out[1], 0.6), atol=0.03, rtol=0)
-
-
-def test_tracks_speed(env):
-    import torch
-    g = env.command_manager.get_term("gait")
-    _step(env, 30, vx=0.2)
-    g.v_ref[:] = 0.2  # (zero actions: robots fall and reset, so set it; no env.step below)
-    term = env.reward_manager._term_cfgs[env.reward_manager._term_names.index("trust_tracks_speed")]
-    n = int(4.0 / env.step_dt)
-    v = torch.zeros(env.num_envs, 6, device=env.device)
-    for fwd, check in ((0.2, lambda r: r.min() > 0.95), (0.0, lambda r: r.max() < 0.05)):
-        term.func.reset()
-        for _ in range(n):
-            _hold(env, 0.2, 0.0)
-            h = g.travel_heading()
-            v[:, 0], v[:, 1] = torch.cos(h) * fwd, torch.sin(h) * fwd
-            g.robot.write_root_link_velocity_to_sim(v)
-            env.sim.forward()
-            r = _trust(env, "trust_tracks_speed")
-        assert bool(check(r)), (fwd, r)
+# -- step 7: per-step eval columns ------------------------------------------------------------
 
 
 def test_eval_table_per_step_columns():
@@ -550,52 +461,315 @@ def test_eval_table_per_step_columns():
     assert "slide cm/step" in t and "1.50" in t and "late s/step" in t and "0.05" in t
 
 
-# -- step 7b: wide twins -----------------------------------------------------------------------
+# -- step 8: mirror symmetry -----------------------------------------------------------------
 
 
-def test_step7b_terms_registered(reference):
-    from gait_studio.rl.task import TRUST_REWARDS, TRUST_REWARDS_7B, env_cfg
-    cfg = env_cfg(reference)
-    assert set(TRUST_REWARDS_7B) <= set(cfg.rewards)
-    for twin, tight in (("trust_no_drift_wide", "trust_no_drift"),
-                        ("trust_no_veer_wide", "trust_no_veer"),
-                        ("trust_standing_still_wide", "trust_standing_still")):
-        a, b = cfg.rewards[twin], cfg.rewards[tight]
-        assert a.func is b.func or a.func.__name__ == b.func.__name__
-        assert a.weight > 0 and a.params["std"] >= 3 * b.params["std"]  # same term, wider
-    assert cfg.rewards["trust_stands_planted"].weight < 0
-
-
-def test_penalties_are_bounded(reference):
-    """A penalty that can grow without bound makes falling pay (step 7b)."""
-    from gait_studio.rl.task import TRUST_REWARDS_7, TRUST_REWARDS_7B
-    worst = {"no_drag": 2 * 0.5, "lifts_on_time": 2.0, "stands_planted": 2.0}
-    total = 0.0
-    for func, w, _ in [*TRUST_REWARDS_7.values(), *TRUST_REWARDS_7B.values()]:
-        if w < 0:
-            total += -w * worst[func]
-    assert total <= 12.0
-
-
-def test_no_drag_is_capped(env):
+def test_mirror_is_an_involution(env):
     import torch
-    from gait_studio.rl.trust_rewards import no_drag
+    from gait_studio.rl.symmetry import mirror, mirror_actions, mirror_obs
+    _step(env, 60, vx=0.5, wz=0.3)
+    obs = env.observation_manager.compute()
+    for group in ("actor", "critic"):
+        x = obs[group]
+        m = mirror_obs(env, group, x)
+        assert not torch.allclose(m, x)
+        torch.testing.assert_close(mirror_obs(env, group, m), x)
+    a = torch.randn(4, env.action_manager.total_action_dim, device=env.device)
+    torch.testing.assert_close(mirror_actions(mirror_actions(a)), a)
+    from tensordict import TensorDict
+    td = TensorDict({g: obs[g] for g in ("actor", "critic")}, batch_size=[env.num_envs])
+    o2, a2 = mirror(env, td, a[:env.num_envs] if env.num_envs <= 4 else
+                    torch.randn(env.num_envs, a.shape[1], device=env.device))
+    assert o2.batch_size[0] == 2 * env.num_envs and a2.shape[0] == 2 * env.num_envs
+
+
+def test_mirror_terms(env):
+    """Each term mirrors as it should: the command's turn and the phase, and the joints
+    exactly as the Studio's own mirror (Robot.mirror_joints)."""
+    import numpy as np
+    import torch
+    from gait_studio.robot import Robot
+    from gait_studio.rl.symmetry import mirror_actions, mirror_obs
+    om = env.observation_manager
+    names, dims = om.active_terms["actor"], om.group_obs_term_dim["actor"]
+    at = {}
+    i = 0
+    for n_, d in zip(names, dims):
+        at[n_] = slice(i, i + d[0])
+        i += d[0]
+    x = torch.randn(3, i, device=env.device)
+    m = mirror_obs(env, "actor", x)
+    c = at["command"]
+    torch.testing.assert_close(m[:, c], x[:, c] * torch.tensor([1.0, -1, -1], device=env.device))
+    p = at["gait_phase"]
+    torch.testing.assert_close(m[:, p], -x[:, p])
+    q = np.random.default_rng(0).normal(size=29)
+    want = Robot.load().mirror_joints(q)
+    got = mirror_actions(torch.as_tensor(q, dtype=torch.float32)[None])[0].numpy()
+    np.testing.assert_allclose(got, want, atol=1e-6)
+    j = at["joint_pos"]
+    np.testing.assert_allclose(m[0, j].cpu().numpy(),
+                               Robot.load().mirror_joints(x[0, j].cpu().numpy()), atol=1e-6)
+
+
+def test_reference_is_mirror_symmetric(reference):
+    """The mirrored sample is valid: the reference pose half a cycle later is the mirror
+    of this one (so mirroring the phase as +0.5 is right)."""
+    import numpy as np
+    from gait_studio.robot import Robot
+    rb = Robot.load()
+    with np.load(reference) as z:
+        jp = z["joint_pos"]
+    P = jp.shape[1]
+    for i in range(jp.shape[0]):
+        for k in range(0, P, 10):
+            np.testing.assert_allclose(rb.mirror_joints(jp[i, k]), jp[i, (k + P // 2) % P],
+                                       atol=1e-4)
+
+
+def test_runner_has_symmetry(reference):
+    from mjlab.tasks.registry import load_runner_cls
+    from rsl_rl.utils import resolve_callable
+
+    from gait_studio.rl.symmetry import SYMMETRY_CFG, GaitRunner, mirror
+    from gait_studio.rl.task import register
+    assert load_runner_cls(register(reference)) is GaitRunner
+    assert SYMMETRY_CFG["use_data_augmentation"]
+    assert resolve_callable(SYMMETRY_CFG["data_augmentation_func"]) is mirror
+
+
+# -- step 8: step 6 with its slip fixed --------------------------------------------------------
+
+
+def test_step_timing():
+    """Each foot's last touchdown / liftoff holds its score (on time 1, 0.07 cycle late ~0.6),
+    the reward is the mean of the four; a tap overwrites a good score; no step in a cycle
+    drops to 0; nothing while the clock is held."""
+    import math
+    import types
+
+    import torch
+
+    from gait_studio.reference import Reference
+    from gait_studio.rl.style_rewards import step_timing
+    ref = Reference("exports/exaggerated_walk.npz")
+    n = 3
+    found = torch.zeros(n, 2)
+    g = types.SimpleNamespace(ref=ref, phase=torch.zeros(n), v_ref=torch.full((n,), 0.2),
+                              cfg=types.SimpleNamespace(twist_command="twist"))
+    twist = torch.zeros(n, 3)
+    env = types.SimpleNamespace(
+        num_envs=n, device="cpu", step_dt=0.02,
+        scene={"feet": types.SimpleNamespace(data=types.SimpleNamespace(found=found))},
+        command_manager=types.SimpleNamespace(get_term=lambda _: g,
+                                              get_command=lambda _: twist))
+    term = step_timing(None, env)
+    call = lambda: term(env, "gait", "feet", std=0.1)  # noqa: E731
+    term.prev[:] = False  # both feet in the air
+    # left lands: on time, 0.07 late; robot 2 is told to stand
+    g.phase = torch.tensor([0.0, 0.07, 0.0])
+    g.v_ref = torch.tensor([0.2, 0.2, 0.0])
+    found[:, 0] = 1
+    r = call()
+    assert abs(float(r[0]) - 0.25) < 1e-4  # one of four scores held, at 1
+    assert abs(float(r[1]) - 0.25 * math.exp(-0.49)) < 1e-3
+    assert float(r[2]) == 0.0
+    assert abs(float(call()[0]) - 0.25) < 1e-4  # held while nothing happens
+    # a tap: lift and land again mid-stance -- both scores bad
+    g.phase[:] = 0.3
+    found[:, 0] = 0
+    call()
+    found[:, 0] = 1
+    assert float(call()[0]) < 0.01
+    # no touchdown in a whole cycle: the clock passes 0.5 twice -> 0
+    term.score[:] = 1.0
+    term.seen[:] = False
+    for p in (0.45, 0.55):
+        g.phase[:] = p
+        r = call()
+    assert abs(float(r[0]) - 0.75) < 1e-4  # left touchdown score dropped (no event seen)
+
+
+@pytest.mark.parametrize("yaw", [0.0, 2.0])
+def test_follows_turn(env, yaw):
+    """Turn tracking is the reference's: a robot turning exactly as told plus the style's hip
+    twist scores 1, whichever way it faces and however it rolls / pitches; without the twist
+    it scores less."""
+    import torch
+    from gait_studio.rl import trust_rewards as T
+    from gait_studio.rl.task import TURN_TRACKING, env_cfg
+    cfg = env.reward_manager.get_term_cfg("track_angular_velocity")
+    assert cfg.func is T.follows_turn and cfg.weight == 2.0
+    assert cfg.params["std"] == TURN_TRACKING[1]["std"]
     g = env.command_manager.get_term("gait")
-    _step(env, 150, vx=0.0)
-    down = (env.scene["feet_ground_contact"].data.found > 0).all(-1)
-    assert bool(down.any())
+    _step(env, 200, vx=0.6)
+    _hold(env, 0.6, 0.3)
+    _pose_robot_as_reference(env, yaw)
     v = torch.zeros(env.num_envs, 6, device=env.device)
-    v[:, 1] = 3.0
+    v[:, 3], v[:, 4] = 0.5, -0.4  # roll / pitch rates: not judged here
+    v[:, 5] = 0.3 + g.target["pelvis_ang_vel"][:, 2]
     g.robot.write_root_link_velocity_to_sim(v)
     env.sim.forward()
-    assert float(no_drag(env, "gait", "feet_ground_contact")[down].max()) <= 1.0 + 1e-6
+    assert float(_trust(env, "track_angular_velocity", std=0.15).min()) > 0.99
+    v[:, 5] = 0.3  # the command, without the style's twist
+    g.robot.write_root_link_velocity_to_sim(v)
+    env.sim.forward()
+    big = g.target["pelvis_ang_vel"][:, 2].abs() > 0.15
+    if bool(big.any()):
+        assert float(_trust(env, "track_angular_velocity", std=0.15)[big].max()) < 0.5
+    del env_cfg
 
 
-def test_planted_standing(env):
+def test_step6_rewards_with_the_slip_fix(reference):
+    from gait_studio.rl.task import STYLE_REWARDS, TRUST_REWARDS, env_cfg
+    cfg = env_cfg(reference)
+    assert set(STYLE_REWARDS) | set(TRUST_REWARDS) <= set(cfg.rewards) and not cfg.curriculum
+    for gone in ("trust_no_drag", "trust_lifts_on_time", "trust_tracks_speed",
+                 "trust_stands_planted", "trust_no_drift_wide", "trust_no_veer_wide"):
+        assert gone not in cfg.rewards, gone  # steps 7 / 7b: removed
+    # trust first over the pose style (contact timing is a main term on purpose: following
+    # the export's step timing is what keeps feet planted when standing and lifting on time)
+    heaviest_pose = max(w for n, (_, w, _) in STYLE_REWARDS.items()
+                        if n not in ("style_contacts", "style_step_timing",
+                                     "style_step_symmetry"))
+    for name in ("trust_standing_still", "trust_no_slip", "trust_no_drift", "trust_no_veer"):
+        assert cfg.rewards[name].weight >= heaviest_pose, name
+    strict = cfg.rewards["trust_no_slip_strict"]
+    assert strict.params["kind"] == "l1"  # step 10: steepest at 0
+    assert cfg.rewards["style_contacts"].params["full_from"] == 0.05
+    assert cfg.rewards["style_contacts"].params["standing"] is True
+    assert cfg.rewards["style_contacts"].params["balanced"] is True
+    strict = cfg.rewards["track_angular_velocity_strict"]  # step 9
+    assert strict.params["std"] < cfg.rewards["track_angular_velocity"].params["std"]
+    assert strict.func is cfg.rewards["track_angular_velocity"].func
+    assert cfg.rewards["style_contacts"].weight == 2.0  # the export's timing: a main term
+    wide = cfg.rewards["trust_standing_still_wide"]
+    assert wide.params["std"] > cfg.rewards["trust_standing_still"].params["std"]
+    assert 0 < wide.weight < cfg.rewards["trust_standing_still"].weight
+
+
+def test_contacts_count_fully_at_slow_speed(env):
+    """Step 6's contact reward faded out below 0.3 m/s (feet were dragged at slow speed);
+    now it counts fully from 0.05 m/s."""
+    import torch
+    g = env.command_manager.get_term("gait")
+    _step(env, 150, vx=0.1)
+    kept = _kept(env, 1, vx=0.1)
+    found = env.scene["feet_ground_contact"].data.found > 0
+    match = (found == g.ref_contact).float().mean(-1)
+    full = (g.v_ref >= 0.05) & kept & (g.turn_in_place == 0)
+    assert bool(full.any())
+    torch.testing.assert_close(_style(env, "style_contacts", balanced=False)[full], match[full])
+    old = _style(env, "style_contacts", full_from=None, balanced=False)  # step 6: faded by contact_weight
+    assert float((old[full] - g.contact_weight[full] * match[full]).abs().max()) < 1e-6
+    assert float(g.contact_weight[full].max()) < 0.5  # (0.1 m/s: step 6 counted it < half)
+
+
+def test_contacts_count_when_standing(env):
+    """Standing (reference at speed 0, both feet down): the contact reward counts fully, so
+    a robot marching in place scores less than one standing on both feet."""
+    import torch
     g = env.command_manager.get_term("gait")
     _step(env, 150, vx=0.0)
-    _hold(env, 0.0, 0.0)
-    off = (env.scene["feet_ground_contact"].data.found == 0).float().sum(-1)
-    assert bool((_trust(env, "trust_stands_planted") == off).all())
-    _hold(env, 0.3, 0.0)  # told to walk: not judged
-    assert float(_trust(env, "trust_stands_planted").max()) == 0.0
+    kept = _kept(env, 1, vx=0.0)
+    still = kept & (g.v_ref <= 1e-6) & (g.turn_in_place == 0)
+    assert bool(still.any())
+    found = env.scene["feet_ground_contact"].data.found > 0
+    want = found.float().mean(-1)  # reference: both down
+    torch.testing.assert_close(_style(env, "style_contacts")[still], want[still])
+    assert float(_style(env, "style_contacts", standing=False)[still].max()) == 0.0
+
+
+def test_contacts_balanced():
+    """Ground and air time count equally: over a cycle, never lifting a foot scores half,
+    the export's own timing scores 1 (the plain share gave standing 60%)."""
+    import types
+
+    import torch
+
+    from gait_studio.reference import Reference
+    from gait_studio.rl.style_rewards import contact_balance
+    ref = Reference("exports/exaggerated_walk.npz")
+    phase = torch.linspace(0, 1, 1001)[:-1]
+    v = torch.full_like(phase, 0.1)
+    want = ref.contact(v, phase)
+    g = types.SimpleNamespace(ref=ref, ref_contact=want, v_ref=v)
+    w = contact_balance(g)
+    perfect = (w * (want == want).float()).mean()
+    stand = (w * (want == torch.ones_like(want)).float()).mean()
+    assert abs(float(perfect) - 1.0) < 0.01
+    assert abs(float(stand) - 0.5) < 0.01
+    duty = float(ref.liftoff_at(torch.tensor(0.1)))  # (0.67 at 0.1 m/s: slower stays down longer)
+    assert abs(float((want == torch.ones_like(want)).float().mean()) - duty) < 0.01  # plain
+    g.v_ref = torch.zeros_like(v)  # standing: plain share
+    assert float((contact_balance(g) - 1).abs().max()) == 0.0
+
+
+@pytest.mark.parametrize("yaw", [0.0, 1.3])
+def test_foot_spacing(env, yaw):
+    """Feet placed exactly as the export's score 1 while it has both down (whichever way the
+    robot faces), and the term is 0 while it has a foot in the air."""
+    g = env.command_manager.get_term("gait")
+    _step(env, 60, vx=0.6)
+    for _ in range(100):  # (few robots: step until some have both feet down, some not)
+        both = g.ref_contact.all(-1) & (g.turn_in_place == 0)
+        if bool(both.any()) and bool((~g.ref_contact.all(-1)).any()):
+            break
+        _step(env, 1, vx=0.6)
+    _hold(env, 0.6, 0.0)
+    _pose_robot_as_reference(env, yaw)
+    r = _style(env, "style_foot_spacing")
+    both = g.ref_contact.all(-1) & (g.turn_in_place == 0)
+    assert bool(both.any()) and bool((~g.ref_contact.all(-1)).any())
+    # (~6 mm: stored places are blended between table rows; with the l1 kernel that costs
+    # ~16 %, a constant floor)
+    assert float(r[both].min()) > 0.8
+    assert float(r[~g.ref_contact.all(-1)].abs().max()) == 0.0
+
+
+def test_step_symmetry():
+    """A touchdown half a cycle after the other foot's scores 1 (whatever the clock's own
+    timing), a limp (0.35 / 0.65) about exp(-3); a foot with no touchdown for 1.25 cycles
+    drops to 0."""
+    import math
+    import types
+
+    import torch
+
+    from gait_studio.rl.style_rewards import step_symmetry
+    n = 2
+    found = torch.zeros(n, 2)
+    g = types.SimpleNamespace(phase=torch.zeros(n), v_ref=torch.full((n,), 0.2),
+                              cfg=types.SimpleNamespace(twist_command="twist"))
+    twist = torch.zeros(n, 3)
+    env = types.SimpleNamespace(
+        num_envs=n, device="cpu",
+        scene={"feet": types.SimpleNamespace(data=types.SimpleNamespace(found=found))},
+        command_manager=types.SimpleNamespace(get_term=lambda _: g,
+                                              get_command=lambda _: twist))
+    term = step_symmetry(None, env)
+    call = lambda: term(env, "gait", "feet", std=0.05)  # noqa: E731
+
+    def go(phase, left, right):
+        g.phase = torch.tensor(phase)
+        found[:, 0], found[:, 1] = torch.tensor(left), torch.tensor(right)
+        return call()
+    term.prev[:] = False
+    go([0.10, 0.10], [1.0, 1.0], [0.0, 0.0])  # both robots: left down
+    go([0.30, 0.30], [1.0, 1.0], [0.0, 0.0])
+    r = go([0.60, 0.45], [1.0, 1.0], [1.0, 1.0])  # right down 0.5 / 0.35 cycle later
+    assert abs(float(r[0]) - 0.5) < 1e-4  # (left's score still 0: its own was the first)
+    assert abs(float(r[1]) - 0.5 * math.exp(-0.15 / 0.05)) < 1e-4
+    for p in (0.9, 1.2, 1.5, 1.8, 2.1):  # nothing lands for a while
+        r = go([p % 1, p % 1], [1.0, 1.0], [1.0, 1.0])
+    assert float(r.max()) == 0.0
+
+
+def test_l1_kernel_is_steep_at_zero():
+    """MimicLite's kernel: a small error still costs (the gaussian's is ~free)."""
+    import torch
+
+    from gait_studio.rl.style_rewards import kernel
+    e = torch.tensor(0.01)  # e.g. 1 cm with a 0.1 tolerance
+    assert 1 - float(kernel(e, 0.1, "l1")) > 0.09
+    assert 1 - float(kernel(e**2, 0.1, "gauss")) < 0.011

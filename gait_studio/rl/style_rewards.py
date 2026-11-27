@@ -7,9 +7,18 @@ relative to the pelvis in the robot's direction of travel, pelvis height and til
 Turning (decided with the user):
 - walking while turning keeps the full style; only the hip-yaw joints, which must rotate
   to steer, are left out of the joint reward in proportion to the turn rate;
-- turning in place (slow and turning, the command's `turn_in_place` weight t) relaxes the
-  *legs* (joints, leg bodies, contacts) by (1 - t); the upper body (waist, arms, torso)
-  keeps its style.
+- turning in place (slow and turning, the command's `turn_in_place` weight t) relaxes
+  the *legs* (joints, leg bodies, contacts) by (1 - t): they only need to step evenly
+  (`step_timing`, which stays on). The upper body keeps its style there -- not for looks:
+  with no style at all while turning in place, nothing in those robots' rewards objected to
+  jerky motion, and PPO's action noise (one value for every robot) stayed at 0.77 instead
+  of falling to ~0.58, stalling every term (step 8, tested one change at a time).
+
+Step 8: `step_timing` rewards each touchdown / liftoff by how close it lands to the
+export's moment for it. The share-of-time contact term barely saw rhythm: a visible limp
+(one foot 120 ms late) cost it 7 %, so the policy limped at 0.1-0.3 m/s. The upper body is
+split into waist and arms with their own (tighter) tolerances: averaged over all 17 joints
+at 0.25 rad, the waist twisting twice as far the wrong way cost 1.7 %.
 """
 
 from __future__ import annotations
@@ -26,6 +35,20 @@ if TYPE_CHECKING:
 
 LEG_JOINTS = slice(0, 12)  # left and right hip, knee, ankle (joint order, see README)
 UPPER_JOINTS = slice(12, 29)  # waist and arms
+GROUPS = {"upper": UPPER_JOINTS, "waist": slice(12, 15), "arms": slice(15, 29)}
+# step 10: the legs split by what balancing needs. Shape -- hip pitch and knee: the step's
+# look (knee lift, stride) -- strict; balance -- hip roll / yaw, ankle pitch / roll: where a
+# real robot shifts its weight and pressure to stay up -- loose, room for the small changes
+# that make the generated motion physically possible.
+LEG_GROUPS = {"legs": list(range(12)), "legs_shape": [0, 3, 6, 9],
+              "legs_balance": [1, 2, 4, 5, 7, 8, 10, 11]}
+
+
+def kernel(e: torch.Tensor, std: float, kind: str = "gauss") -> torch.Tensor:
+    """exp(-e^2 / std^2) ("gauss", e an error *squared* here) or exp(-e / std) ("l1", e an
+    error magnitude). Step 10 (from MimicLite): the l1 kernel is steepest at 0, so the last
+    centimetre / degree still costs; the gaussian is flat there (small errors nearly free)."""
+    return torch.exp(-e / std) if kind == "l1" else torch.exp(-e / std**2)
 HIP_YAW = (2, 8)  # left / right hip yaw, within LEG_JOINTS
 LEG_BODIES = slice(0, 6)  # hip roll, knee, ankle roll links (export KEY_BODIES order)
 UPPER_BODIES = slice(6, 13)  # torso, shoulders, elbows, wrists
@@ -37,25 +60,34 @@ def _gait(env: ManagerBasedRlEnv, command_name: str) -> GaitCommand:
 
 
 def _legs_weight(g: GaitCommand) -> torch.Tensor:
+    """1, fading to 0 while turning in place -- unless the export steps in place for it
+    (schema 4, step 9): then the legs follow that stepping (1)."""
+    if g.ref.in_place is not None:
+        return torch.ones_like(g.turn_in_place)
     return 1.0 - g.turn_in_place
 
 
-def joint_pos(env: ManagerBasedRlEnv, command_name: str, group: str, std: float
-              ) -> torch.Tensor:
-    """Joint angles vs the reference. Legs: hip yaw fades out with the turn rate, and the
-    whole term is relaxed while turning in place. Upper: always."""
+def joint_pos(env: ManagerBasedRlEnv, command_name: str, group: str, std: float,
+              kind: str = "gauss") -> torch.Tensor:
+    """Joint angles vs the reference. `group`: legs, legs_shape, legs_balance (hip yaw fades
+    out with the turn rate; relaxed while turning in place), waist, arms, or upper (waist and
+    arms). `kind`: "gauss" -- mean squared error, exp(-e / std^2) -- or "l1" -- mean absolute
+    error, exp(-e / std), as MimicLite (`kernel`)."""
     g = _gait(env, command_name)
-    err = (g.robot.data.joint_pos - g.target["joint_pos"]) ** 2
-    if group == "legs":
-        err = err[:, LEG_JOINTS]
+    d = g.robot.data.joint_pos - g.target["joint_pos"]
+    err = d.abs() if kind == "l1" else d**2
+    if group in LEG_GROUPS:
+        idx = LEG_GROUPS[group]
+        err = err[:, LEG_JOINTS][:, idx]
         twist = env.command_manager.get_command(g.cfg.twist_command)
         turning = (twist[:, 2].abs() / FULL_TURN).clamp(max=1.0)
         w = torch.ones_like(err)
         for j in HIP_YAW:
-            w[:, j] = 1.0 - turning
-        e = (w * err).sum(-1) / w.sum(-1)
-        return _legs_weight(g) * torch.exp(-e / std**2)
-    return torch.exp(-err[:, UPPER_JOINTS].mean(-1) / std**2)
+            if j in idx:
+                w[:, idx.index(j)] = 1.0 - turning
+        e = (w * err).sum(-1) / w.sum(-1).clamp(min=1e-6)
+        return _legs_weight(g) * kernel(e, std, kind)
+    return kernel(err[:, GROUPS[group]].mean(-1), std, kind)
 
 
 def joint_vel(env: ManagerBasedRlEnv, command_name: str, std: float) -> torch.Tensor:
@@ -102,15 +134,179 @@ def pelvis_tilt(env: ManagerBasedRlEnv, command_name: str, std: float) -> torch.
     return torch.exp(-e / std**2)
 
 
-def foot_contact(env: ManagerBasedRlEnv, command_name: str, sensor_name: str
-                 ) -> torch.Tensor:
+def foot_contact(env: ManagerBasedRlEnv, command_name: str, sensor_name: str,
+                 full_from: float | None = None, standing: bool = False,
+                 balanced: bool = False) -> torch.Tensor:
     """Share of feet whose ground contact matches the reference, counted only as much as
-    the steps matter: contact_weight (0 standing still, 1 from 0.3 m/s) and relaxed while
-    turning in place."""
+    the steps matter: 0 standing still, fully from `full_from` m/s (default: the export's
+    stand_ramp, 0.3 m/s), and relaxed while turning in place.
+
+    Step 8: full_from 0.05. Fading out below 0.3 m/s made lifting on time nearly free at
+    slow speed: step 6's feet stayed down after the reference lifted them and were dragged
+    (~2 cm a step at 0.2 m/s).
+
+    `standing`: also count it fully when the reference stands (speed 0: both feet down).
+    Step 8: with the contact reward off at speed 0 a policy marched in place when told to
+    stand, on its own fast rhythm, and the same free-running rhythm at slow speed ignored
+    the export's step timing (and limped to one side or the other).
+
+    `balanced`: time on the ground and time in the air count equally (the average of the
+    two shares, over time). Step 8: the plain share let a policy that never lifted a foot
+    score 60% (each foot is down 60% of the export's cycle) -- it stood still at 0.05-0.1
+    m/s -- and one stepping twice as often, with taps, still ~85%. Balanced, standing
+    scores 50% and every extra lift or touchdown costs more."""
     g = _gait(env, command_name)
     found = env.scene[sensor_name].data.found > 0
-    match = (found == g.ref_contact).float().mean(-1)
-    return g.contact_weight * _legs_weight(g) * match
+    hit = (found == g.ref_contact).float()
+    if balanced:
+        hit = hit * contact_balance(g)
+    match = hit.mean(-1)
+    w = g.contact_weight if full_from is None else (g.v_ref / full_from).clamp(0.0, 1.0)
+    if standing:
+        w = torch.where(g.v_ref <= 1e-6, torch.ones_like(w), w)
+    return w * _legs_weight(g) * match
+
+
+class step_timing:
+    """When each step lands: each foot's last touchdown and last liftoff hold a score, how
+    close it came to the export's moment for it, in cycles (left down at phase 0, right at
+    0.5, each lifting `liftoff` later, as `Reference.contact`): exp(-(miss / std)^2), so on
+    time 1, 0.07 cycle late (a visible limp) ~0.6. Every step pays the mean of the four held
+    scores -- dense, in [0, 1]. A tap overwrites a good score with its own (bad) one; a foot
+    that makes no such event in a cycle drops to 0 (checked half a cycle from the moment), so
+    standing still earns nothing. On whenever the clock runs (walking, turning in place).
+
+    (Step 8, first tries: paying each event as it happened was farmed by tapping, then -- one
+    credit per cycle -- so spiky (~20x a step's reward a few times a cycle) that PPO never
+    settled: action noise stayed at 0.8 and every other term stalled.)
+    """
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        n, dev = env.num_envs, env.device
+        self.prev = torch.ones(n, 2, dtype=torch.bool, device=dev)
+        self.score = torch.zeros(n, 2, 2, device=dev)  # [foot, down / up]
+        self.seen = torch.zeros(n, 2, 2, dtype=torch.bool, device=dev)
+        self.u_prev = torch.zeros(n, 2, device=dev)
+        self.fresh = torch.ones(n, dtype=torch.bool, device=dev)
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        ids = slice(None) if env_ids is None else env_ids
+        self.prev[ids] = True  # (starts standing)
+        self.score[ids] = 0.0
+        self.seen[ids] = False
+        self.fresh[ids] = True
+
+    def __call__(self, env: ManagerBasedRlEnv, command_name: str, sensor_name: str,
+                 std: float) -> torch.Tensor:
+        g = _gait(env, command_name)
+        on = env.scene[sensor_name].data.found > 0
+        events = torch.stack((on & ~self.prev, ~on & self.prev), -1)  # (N, 2, 2)
+        self.prev = on.clone()
+        u = g.ref._local(g.phase).float()  # (N, 2) cycles since each foot's touchdown
+        self.u_prev = torch.where(self.fresh[:, None], u, self.u_prev)
+        self.fresh[:] = False
+        lo = g.ref.liftoff_at(g.v_ref).float()  # (N,): slower steps stay down longer
+        moment = torch.stack((torch.zeros_like(lo), lo), -1)[:, None, :]  # (N, 1, 2) down, up
+        far = (moment + 0.5) % 1.0
+        # half a cycle from the moment: no event since the last check -> 0
+        crossed = ((u[..., None] - far) % 1.0) < ((self.u_prev[..., None] - far) % 1.0)
+        self.score = torch.where(crossed & ~self.seen, torch.zeros_like(self.score), self.score)
+        self.seen &= ~crossed
+        self.u_prev = u
+        miss = (u[..., None] - moment + 0.5) % 1.0 - 0.5
+        self.score = torch.where(events, torch.exp(-(miss / std) ** 2), self.score)
+        self.seen |= events
+        twist = env.command_manager.get_command(g.cfg.twist_command)
+        running = ((g.v_ref > 0) | (twist[:, 2] != 0)).float()
+        return running * self.score.mean((-1, -2))
+
+
+_ANKLES = ("left_ankle_roll_link", "right_ankle_roll_link")
+
+
+def foot_spacing(env: ManagerBasedRlEnv, command_name: str, std: float, kind: str = "gauss"
+                 ) -> torch.Tensor:
+    """Where the feet are relative to each other while the export has both down (double
+    support, and standing): the left ankle minus the right, in the direction of travel --
+    stance width and step length -- vs the export's. 0 when the export has a foot in the
+    air (nothing to compare: the swing foot is free); relaxed while turning in place.
+
+    Step 9: feet were placed unevenly. Nothing scored it: feet were scored only relative to
+    the pelvis (10 cm tolerance), so a pelvis swaying more than the export's (it must, to
+    balance) dragged the feet's places with it."""
+    g = _gait(env, command_name)
+    ids = getattr(g, "_ankle_ids", None)
+    if ids is None:
+        names = list(g.robot.body_names)
+        ids = ([names.index(n) for n in _ANKLES], [g.ref.body_names.index(n) for n in _ANKLES])
+        g._ankle_ids = ids
+    rob, ref = ids
+    p = g.robot.data.body_link_pos_w[:, rob, :2]
+    d = p[:, 0] - p[:, 1]  # (N, 2) world, left minus right
+    h = g.travel_heading()
+    c, s = torch.cos(h), torch.sin(h)
+    d_travel = torch.stack((c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1]), -1)
+    want = g.target["body_pos"][:, ref[0], :2] - g.target["body_pos"][:, ref[1], :2]
+    e = ((d_travel - want) ** 2).sum(-1)
+    if kind == "l1":
+        e = e.sqrt()
+    both = g.ref_contact.all(-1).float()
+    return both * _legs_weight(g) * kernel(e, std, kind)
+
+
+class step_symmetry:
+    """Even steps: each touchdown should come half a cycle (of the clock) after the other
+    foot's last one -- left-to-right as long as right-to-left -- whatever the timing against
+    the clock itself (`step_timing`). Each foot's last touchdown holds its score, exp(-|miss| /
+    std) (l1); the reward is the mean of the two; a foot with no touchdown for 1.25 cycles
+    drops to 0. On whenever the clock runs.
+
+    Step 10: the user cares most about the timing's symmetry; with the absolute timing alone
+    (0.1 cycle tolerance) some robots limped (one step 1.1 s, the next 0.4 s)."""
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        n, dev = env.num_envs, env.device
+        self.prev = torch.ones(n, 2, dtype=torch.bool, device=dev)
+        self.since = torch.zeros(n, 2, device=dev)  # clock cycles since each touchdown
+        self.score = torch.zeros(n, 2, device=dev)
+        self.phase_prev = torch.zeros(n, device=dev)
+        self.fresh = torch.ones(n, dtype=torch.bool, device=dev)
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        ids = slice(None) if env_ids is None else env_ids
+        self.prev[ids] = True
+        self.since[ids] = 0.0
+        self.score[ids] = 0.0
+        self.fresh[ids] = True
+
+    def __call__(self, env: ManagerBasedRlEnv, command_name: str, sensor_name: str,
+                 std: float) -> torch.Tensor:
+        g = _gait(env, command_name)
+        on = env.scene[sensor_name].data.found > 0
+        down = on & ~self.prev
+        self.prev = on.clone()
+        self.phase_prev = torch.where(self.fresh, g.phase, self.phase_prev)
+        self.fresh[:] = False
+        adv = (g.phase - self.phase_prev) % 1.0  # clock advance this step (< 0.5)
+        self.phase_prev = g.phase.clone()
+        self.since += adv[:, None]
+        other = self.since.flip(-1)  # since the other foot's touchdown
+        miss = other - 0.5
+        self.score = torch.where(down, torch.exp(-miss.abs() / std), self.score)
+        self.since = torch.where(down, torch.zeros_like(self.since), self.since)
+        self.score = torch.where(self.since > 1.25, torch.zeros_like(self.score), self.score)
+        twist = env.command_manager.get_command(g.cfg.twist_command)
+        running = ((g.v_ref > 0) | (twist[:, 2] != 0)).float()
+        return running * self.score.mean(-1)
+
+
+def contact_balance(g: GaitCommand) -> torch.Tensor:
+    """(N, 2) per-foot weights so that, averaged over a cycle, ground time and air time
+    count equally: 1 / (2 duty) where the reference foot is down, 1 / (2 (1 - duty)) where
+    it is up (1 at speed 0: nothing but standing)."""
+    duty = g.ref.liftoff_at(g.v_ref).float()[:, None]  # (N, 1): per speed
+    w = torch.where(g.ref_contact, 0.5 / duty, 0.5 / (1.0 - duty))
+    return torch.where((g.v_ref <= 1e-6)[:, None], torch.ones_like(w), w)
 
 
 def _body_ids(g: GaitCommand) -> list[int]:

@@ -12,8 +12,12 @@ contact weight are exact rules from the motion's numbers stored with the table:
 
     cadence(v)        = cadence0 * sqrt(max(v, stand_ramp) / v0)            cycles/s
     u                 = phase (left), (phase - 0.5) % 1 (right)             since touchdown
-    contact           = u < liftoff                  (both feet down at v = 0)
-    heel / toe down   = u < heel_off / foot_flat <= u < liftoff
+    contact           = u < liftoff(v)               (both feet down at v = 0)
+    heel / toe down   = u < heel_off(v) / foot_flat(v) <= u < liftoff(v)
+
+The timing is per speed (schema 3: slower steps keep the swing's duration and stay down
+longer, see engine.timing_at), linear in speed between table rows; older exports have one
+timing for every speed.
     contact_weight(v) = min(v / stand_ramp, 1)
 """
 
@@ -43,6 +47,20 @@ class Reference:
         # timing is authored to 4 decimals; undo float32's 0.6 -> 0.6000000238
         self.liftoff, self.foot_flat, self.heel_off = (
             round(float(data[k]), 6) for k in ("liftoff", "foot_flat", "heel_off"))
+        # per-speed timing (S, 3): liftoff, foot_flat, heel_off (schema 3; else constant)
+        if "liftoff_v" in data:
+            cols = [np.round(data[k].astype(np.float64), 6)
+                    for k in ("liftoff_v", "foot_flat_v", "heel_off_v")]
+        else:
+            n = len(data["speeds"])
+            cols = [np.full(n, x) for x in (self.liftoff, self.foot_flat, self.heel_off)]
+        self.timing_table = torch.as_tensor(np.stack(cols, -1), dtype=torch.float64,
+                                            device=self.device)
+        # stepping in place, for turning in place (schema 4): one row, (P, ...) per field
+        self.in_place = ({k: t(data[f"inplace_{k}"]) for k in _TABLE_FIELDS}
+                         if "inplace_joint_pos" in data else None)
+        self.in_place_liftoff = (round(float(data["inplace_liftoff"]), 6)
+                                 if self.in_place is not None else None)
         self.joint_names = [str(n) for n in data["joint_names"]]
         self.body_names = [str(n) for n in data["body_names"]]
         self.gait_yaml = str(data["gait_yaml"])
@@ -72,16 +90,61 @@ class Reference:
     def _still(self, v, flags: torch.Tensor) -> torch.Tensor:
         return flags | (self._v(v) <= _STILL).unsqueeze(-1)
 
+    def _timing(self, v, k: int) -> torch.Tensor:
+        """Timing column k (0 liftoff, 1 foot_flat, 2 heel_off) at speed v, float64."""
+        v = self._v(v)
+        flat = v.reshape(-1).contiguous()
+        S = len(self.speeds)
+        i0 = (torch.searchsorted(self.speeds, flat, right=True) - 1).clamp(0, max(S - 2, 0))
+        i1 = (i0 + 1).clamp(max=S - 1)
+        gap = (self.speeds[i1] - self.speeds[i0]).double()
+        w = torch.where(gap > 0, (flat - self.speeds[i0]).double() / gap.clamp(min=1e-9),
+                        torch.zeros_like(gap))
+        col = self.timing_table[:, k]
+        out = (1 - w) * col[i0] + w * col[i1]
+        return torch.round(out * 1e6).div(1e6).reshape(v.shape)
+
+    def liftoff_at(self, v) -> torch.Tensor:
+        """Share of the cycle each foot stays down at speed v (float64, shape of v)."""
+        return self._timing(v, 0)
+
     def contact(self, v, phase) -> torch.Tensor:
         """(..., 2) bool: [left, right] foot on the ground."""
-        return self._still(v, self._local(phase) < self.liftoff)
+        u, lo = torch.broadcast_tensors(self._local(phase), self.liftoff_at(v)[..., None])
+        return self._still(v, u < lo)
 
     def heel_contact(self, v, phase) -> torch.Tensor:
-        return self._still(v, self._local(phase) < self.heel_off)
+        u, ho = torch.broadcast_tensors(self._local(phase), self._timing(v, 2)[..., None])
+        return self._still(v, u < ho)
 
     def toe_contact(self, v, phase) -> torch.Tensor:
         u = self._local(phase)
-        return self._still(v, (u >= self.foot_flat) & (u < self.liftoff))
+        ff, lo = self._timing(v, 1)[..., None], self.liftoff_at(v)[..., None]
+        return self._still(v, (u >= ff) & (u < lo))
+
+    def lookup_in_place(self, phase) -> dict[str, torch.Tensor]:
+        """Every field of the stepping-in-place row at `phase` ((N,)), linear in phase."""
+        ph = torch.as_tensor(phase, dtype=torch.float32, device=self.device).reshape(-1) % 1.0
+        P = len(self.phases)
+        x = ph * P
+        j0 = x.floor().long() % P
+        j1 = (j0 + 1) % P
+        wp = x - x.floor()
+        out = {}
+        for k, arr in self.in_place.items():
+            c0, c1 = arr[j0], arr[j1]
+            b = wp.reshape((-1,) + (1,) * (c0.dim() - 1))
+            if k in _QUAT_FIELDS:
+                c1 = torch.where((c1 * c0).sum(-1, keepdim=True) < 0, -c1, c1)
+            val = (1 - b) * c0 + b * c1
+            if k in _QUAT_FIELDS:
+                val = val / val.norm(dim=-1, keepdim=True)
+            out[k] = val
+        return out
+
+    def contact_in_place(self, phase) -> torch.Tensor:
+        """(..., 2) bool: feet down while stepping in place."""
+        return self._local(phase) < self.in_place_liftoff
 
     def lookup(self, v, phase) -> dict[str, torch.Tensor]:
         """Every table field at speed v and phase (both (N,) or scalars)."""

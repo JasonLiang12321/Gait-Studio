@@ -18,12 +18,13 @@ from pathlib import Path
 
 import numpy as np
 
-from gait_studio.engine import STAND_RAMP, Trajectory, motion_at_speed
+from gait_studio.engine import STAND_RAMP, Trajectory, motion_at_speed, stepping_in_place
 from gait_studio.gait import Anchor
 from gait_studio.ik import LimbIK
 from gait_studio.robot import Robot
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4  # 3: contact timing per speed (liftoff_v, foot_flat_v, heel_off_v)
+# 4: stepping in place, for turning in place (inplace_* fields, engine.stepping_in_place)
 SPEED_STEP = 0.01  # m/s between table rows
 PHASES = 200  # samples per gait cycle
 # mjlab's G1 tracking bodies (tasks/tracking/config/g1); the pelvis has its own fields
@@ -63,6 +64,7 @@ def build_reference(robot: Robot, anchor: Anchor, *, lock_feet: bool = True,
     speeds = export_speeds(anchor, step)
     ids = [robot.model.body(n).id for n in KEY_BODIES]
     cols: dict[str, list] = {k: [] for k in (*_POSE_FIELDS, "body_pos", "body_quat")}
+    timing_rows = []  # (liftoff, foot_flat, heel_off) per speed: slower steps stay down longer
     for n, v in enumerate(speeds):
         if progress:
             progress(n, len(speeds))
@@ -73,10 +75,19 @@ def build_reference(robot: Robot, anchor: Anchor, *, lock_feet: bool = True,
         bp, bq = _key_bodies(robot, tr, ids)
         cols["body_pos"].append(bp)
         cols["body_quat"].append(bq)
+        tt = tr.timing or anchor.timing
+        timing_rows.append((tt.liftoff, tt.foot_flat, tt.heel_off))
     if progress:
         progress(len(speeds), len(speeds))
     t = anchor.timing
     out = {k: np.stack(v).astype(np.float32) for k, v in cols.items()}
+    ip = stepping_in_place(robot, anchor, num_samples=PHASES, ik=ik, plant_feet=lock_feet)
+    for k in _POSE_FIELDS:
+        out[f"inplace_{k}"] = getattr(ip, k).astype(np.float32)
+    bp, bq = _key_bodies(robot, ip, ids)
+    out["inplace_body_pos"], out["inplace_body_quat"] = bp.astype(np.float32), bq.astype(np.float32)
+    out["inplace_liftoff"] = np.float64(ip.timing.liftoff)
+    out["inplace_cadence"] = np.float64(ip.cadence)
     out.update(
         speeds=speeds.astype(np.float32),
         phase=(np.arange(PHASES) / PHASES).astype(np.float32),
@@ -84,6 +95,10 @@ def build_reference(robot: Robot, anchor: Anchor, *, lock_feet: bool = True,
         stand_ramp=np.float32(min(STAND_RAMP, anchor.speed)),
         liftoff=np.float32(t.liftoff), foot_flat=np.float32(t.foot_flat),
         heel_off=np.float32(t.heel_off),
+        # per speed (float64: a phase on a timing boundary must land where the generator put it)
+        liftoff_v=np.array([r[0] for r in timing_rows]),
+        foot_flat_v=np.array([r[1] for r in timing_rows]),
+        heel_off_v=np.array([r[2] for r in timing_rows]),
         joint_names=np.array(robot.joint_names), body_names=np.array(KEY_BODIES),
     )
     return out
