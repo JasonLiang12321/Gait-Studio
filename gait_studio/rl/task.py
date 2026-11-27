@@ -40,18 +40,47 @@ the l1 kernel exp(-|e| / std), steepest at 0, so the last centimetre or degree s
 is -- upper body, the step's shape (hip pitch, knee), foot spacing, even steps
 (style_step_symmetry) -- loose where a robot balances: hip roll / yaw, ankles, pelvis tilt.
 
+Step 11 (MimicLite's sim-to-real setup, without its teacher-student ROA; sim2real.py): the
+actor sees only what a G1 measures (no base linear velocity; 0.1 s of history instead),
+joint targets arrive 5-15 ms late, and motors (gains, rotor inertia, friction) and foot
+contacts (friction to 1.6, softness) vary per robot. Rewards unchanged.
+
+Step 12 (rhythm.py): the export is not balanced sideways (its pelvis sways +-3 cm, the feet
+are +-12 cm out; a robot needs about twice the sway), and robots found the balance by
+limping and tapping at slow speed. Balance through the loose joints (the sway is not
+scored), never through extra steps: a short step (less in the air than 0.6 x the export's
+swing) costs (trust_no_short_steps, MimicLite's feet_air_time scaled to the export; limps
+stay step_symmetry's). No-drift counts only sideways motion beyond the export's own sway.
+
+Step 13: balance sideways by foot placement, as people do: the strict foot-spacing term
+scores step length only; the width is held by the wide (0.1 m) term alone, so a step can land
+a few cm wider or narrower instead of a quick extra tap correcting it.
+
+Step 14: tolerances set by the standard rule (BeyondMimic, PBHC): a kernel's slope at a
+typical error e is largest for std = e, so strict twins sit at the median error and wide twins
+at the 90th percentile (measured from a policy under training conditions; scratchpad
+tolerance_measure.py). Strict leg-shape / waist / arm twins tightened to their median; wide
+twin added where the bad cases sat on a flat tail (step symmetry; no-drift's wide twin was
+part of step 7's removed bundle and stays out). Weights kept.
+
+Step 15: arms and waist get three levels -- wide (upper 0.25), middle (0.1 / 0.05, step 10's)
+and strict (0.035 / 0.02): a strict-only twin at the trained error paid ~0 early (the arms
+learned slowly); the middle one steers until they are close. Their total weight is unchanged.
+
 Device and environment count are not fixed here: training runs on whatever mjlab picks
 (`--gpu-ids`, CPU when no GPU is visible) with `--env.scene.num-envs` environments.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import fields
 from pathlib import Path
 
 import numpy as np
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.managers.observation_manager import ObservationTermCfg
+from mjlab.managers.metrics_manager import MetricsTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.rl import RslRlOnPolicyRunnerCfg
 from mjlab.tasks.registry import register_mjlab_task
@@ -60,13 +89,15 @@ from mjlab.tasks.velocity.config.g1.env_cfgs import unitree_g1_flat_env_cfg
 from mjlab.tasks.velocity.config.g1.rl_cfg import unitree_g1_ppo_runner_cfg
 from mjlab.tasks.velocity.mdp import UniformVelocityCommandCfg
 
-from gait_studio.rl import style_rewards, trust_rewards
+from gait_studio.rl import rhythm, sim2real, style_rewards, trust_rewards
 from gait_studio.rl.gait_command import GaitCommandCfg
 from gait_studio.rl.symmetry import GaitRunner
 from gait_studio.rl.velocity_command import StyleVelocityCommandCfg
 
 TASK_ID = "Gait-Style-G1"
-NUM_ENVS = 4096  # default; override with --env.scene.num-envs
+NUM_ENVS = 8192  # default (MimicLite: 8192 a GPU; ~1.5x the experience a second on the 4090
+# as 4096, which left it 72 % busy); override with --env.scene.num-envs
+NUM_MINI_BATCHES = 8  # with NUM_ENVS: the mini-batch size of 4096 x 4 (rsl_rl default)
 TURN_RATE = 0.5  # rad/s: yaw-rate commands in [-TURN_RATE, TURN_RATE]
 STANDING_SHARE = 0.2  # share of commands that are exactly 0 (stand still)
 FORWARD_SHARE = 0.2  # share of commands that walk straight (no turning)
@@ -81,6 +112,9 @@ TURN_TRACKING = ("follows_turn", {"std": 0.5})  # rad/s
 # Step 9: a strict companion. At 0.5 rad/s tolerance, standing still when told to turn at
 # 0.5 rad/s still earned 37 % of turn tracking, and a policy stopped turning in place.
 TURN_TRACKING_STRICT = ("follows_turn", 1.0, {"std": 0.2})  # (function, weight, rad/s)
+# Step 12: a short step's penalty (0..1 per foot, held until its next touchdown), as heavy
+# as the contact timing term
+SHORT_STEP_WEIGHT = 2.0
 
 # Step 3: style rewards (style_rewards.py), name -> (function, weight, params). For scale:
 # speed and turn tracking are 2.0 each, upright 1.0. Stds are each error's tolerance.
@@ -90,7 +124,9 @@ STYLE_REWARDS = {
     # kernel (steepest at 0): hip pitch + knee (the step's shape) strict; hip roll / yaw and
     # ankles (where a robot shifts weight and pressure) loose -- room for the small changes
     # that make the generated motion physically possible
-    "style_joints_legs_shape": ("joint_pos", 1.0, {"group": "legs_shape", "std": 0.1,
+    # step 14: strict twins at the median error (0.045 / 0.019 / 0.032 rad measured): the
+    # kernel's slope at error e is largest for std = e (was 0.1 / 0.05 / 0.1: loose)
+    "style_joints_legs_shape": ("joint_pos", 1.0, {"group": "legs_shape", "std": 0.05,
                                                    "kind": "l1"}),  # rad, mean |error|
     "style_joints_legs_balance": ("joint_pos", 0.5, {"group": "legs_balance", "std": 0.3,
                                                      "kind": "l1"}),  # rad
@@ -98,10 +134,17 @@ STYLE_REWARDS = {
     # step 8: strict waist / arms companions (the 0.25 rad term over all 17 joints let the
     # waist twist the wrong way and the wrists bend for ~2 % of it; alone, strict terms pay 0
     # from scratch -- the wide one keeps the gradient)
-    "style_joints_waist": ("joint_pos", 0.5, {"group": "waist", "std": 0.05,
-                                              "kind": "l1"}),  # rad (step 10: l1)
-    "style_joints_arms": ("joint_pos", 1.0, {"group": "arms", "std": 0.1,
+    "style_joints_waist": ("joint_pos", 0.25, {"group": "waist", "std": 0.02,
+                                               "kind": "l1"}),  # rad (step 10: l1)
+    "style_joints_arms": ("joint_pos", 0.5, {"group": "arms", "std": 0.035,
                                              "kind": "l1"}),  # rad (step 10: l1, 0.5 -> 1)
+    # step 15: a middle level for the arms and waist. Strict only at the trained policy's
+    # error (above), they paid ~0 while the error was still ~5 deg (2.5 std out: flat) and
+    # the arms barely learned; the old tolerance sits at the steep part then
+    "style_joints_waist_mid": ("joint_pos", 0.25, {"group": "waist", "std": 0.05,
+                                                   "kind": "l1"}),  # rad
+    "style_joints_arms_mid": ("joint_pos", 0.5, {"group": "arms", "std": 0.1,
+                                                 "kind": "l1"}),  # rad
     "style_joint_vel": ("joint_vel", 0.2, {"std": 2.0}),  # rad/s
     "style_bodies_legs": ("body_pos", 1.0, {"group": "legs", "std": 0.1}),  # m
     "style_bodies_upper": ("body_pos", 0.5, {"group": "upper", "std": 0.1}),  # m
@@ -123,9 +166,16 @@ STYLE_REWARDS = {
     # most; the absolute timing (above) supports
     "style_step_symmetry": ("step_symmetry", 2.0, {"sensor_name": "feet_ground_contact",
                                                    "std": 0.05}),  # cycles, l1
+    # step 14: a wide twin at the 90th-percentile miss (~0.4 cycle: limps): at 0.05 alone a
+    # limp sat on the flat tail, a less bad limp earned nothing
+    "style_step_symmetry_wide": ("step_symmetry", 1.0, {"sensor_name": "feet_ground_contact",
+                                                        "std": 0.25}),  # cycles, l1
     # step 9: where the feet land relative to each other (width, step length) while the
     # export has both down; strict plus a wide twin (a strict term alone pays 0 from scratch)
-    "style_foot_spacing": ("foot_spacing", 1.0, {"std": 0.03, "kind": "l1"}),  # m (step 10)
+    # (step 13: the strict one scores step length only -- the feet may land a few cm wider or
+    # narrower to balance, as people do, instead of tapping; the wide one keeps the width)
+    "style_foot_spacing": ("foot_spacing", 1.0, {"std": 0.03, "kind": "l1",
+                                                 "axis": "forward"}),  # m (step 10)
     "style_foot_spacing_wide": ("foot_spacing", 0.5, {"std": 0.1}),  # m
 }
 
@@ -204,12 +254,33 @@ def env_cfg(reference: str | Path, play: bool = False) -> ManagerBasedRlEnvCfg:
     cfg.rewards["track_angular_velocity_strict"] = RewardTermCfg(
         func=getattr(trust_rewards, func), weight=weight,
         params={"command_name": "gait", **params})
+
+    # Step 11: what a real G1 changes (sim2real.py): real-sensor observations with history,
+    # command latency, randomised motors and contacts.
+    if os.environ.get("GAIT_SIM2REAL", "1") != "0":  # 0: step 10's setup (to measure its
+        # checkpoints -- the golden baseline -- with today's scripts); GAIT_SIM2REAL_SKIP:
+        # parts left out for ablations ("obs,delay,physics")
+        skip = tuple(x for x in os.environ.get("GAIT_SIM2REAL_SKIP", "").split(",") if x)
+        sim2real.apply(cfg, skip)
+
+    # Step 12: no balancing by extra steps (rhythm.py)
+    contacts = {"command_name": "gait", "sensor_name": "feet_ground_contact"}
+    cfg.rewards["trust_no_short_steps"] = RewardTermCfg(
+        func=rhythm.no_short_steps, weight=-SHORT_STEP_WEIGHT, params=dict(contacts))
+    # step 15: rhythm per command group, logged during training (Episode_Metrics/rhythm_*): the
+    # slow-speed limp never showed in the reward curves (averaged over every robot)
+    for group in rhythm.GROUPS:
+        for kind in ("taps", "limps", "asymmetry"):
+            cfg.metrics[f"rhythm_{group}_{kind}"] = MetricsTermCfg(
+                func=rhythm.rhythm_metric, reduce="last",
+                params={"command_name": "gait", "group": group, "kind": kind})
     return cfg
 
 
 def rl_cfg(reference: str | Path) -> RslRlOnPolicyRunnerCfg:
     cfg = unitree_g1_ppo_runner_cfg()
     cfg.experiment_name = f"gait_style_{Path(reference).stem}"
+    cfg.algorithm.num_mini_batches = NUM_MINI_BATCHES
     # wandb (mjlab's default logger; --agent.logger tensorboard for offline): one project,
     # each run tagged with the export it imitates and that export's fingerprint
     with np.load(reference) as d:

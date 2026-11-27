@@ -113,9 +113,10 @@ class holds_line:
         g = _gait(env, command_name)
         d = g.robot.data
         if axis == "side":
-            h = g.travel_heading()
-            v = d.root_link_lin_vel_w[:, :2]
-            x = -torch.sin(h) * v[:, 0] + torch.cos(h) * v[:, 1]
+            # step 12: drift is sideways motion beyond the export's own sway (a slow cycle,
+            # 1.7 s, outlasts the averages: the authored sway cost up to 9 % here)
+            from gait_studio.rl.style_rewards import side_velocity
+            x = side_velocity(env, g) - g.target["pelvis_lin_vel"][:, 1]
         else:
             twist = env.command_manager.get_command(g.cfg.twist_command)
             x = d.root_link_ang_vel_w[:, 2] - twist[:, 2]

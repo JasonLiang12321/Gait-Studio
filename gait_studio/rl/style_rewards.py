@@ -134,6 +134,23 @@ def pelvis_tilt(env: ManagerBasedRlEnv, command_name: str, std: float) -> torch.
     return torch.exp(-e / std**2)
 
 
+def side_velocity(env: ManagerBasedRlEnv, g: GaitCommand) -> torch.Tensor:
+    """(N,) the pelvis' sideways velocity across its direction of travel (m/s, left +)."""
+    h = g.travel_heading()
+    v = g.robot.data.root_link_lin_vel_w[:, :2]
+    return -torch.sin(h) * v[:, 0] + torch.cos(h) * v[:, 1]
+
+
+def pelvis_sway(env: ManagerBasedRlEnv, command_name: str, std: float, kind: str = "gauss"
+                ) -> torch.Tensor:
+    """Step 12: the side-to-side sway -- the pelvis' sideways velocity vs the export's (the
+    travel frame's y). Nothing scored the sway before (hip / ankle roll, which make it, are
+    loose since step 10), and robots swayed about twice the export at 0.1-0.3 m/s."""
+    g = _gait(env, command_name)
+    e = side_velocity(env, g) - g.target["pelvis_lin_vel"][:, 1]
+    return kernel(e.abs() if kind == "l1" else e**2, std, kind)
+
+
 def foot_contact(env: ManagerBasedRlEnv, command_name: str, sensor_name: str,
                  full_from: float | None = None, standing: bool = False,
                  balanced: bool = False) -> torch.Tensor:
@@ -224,8 +241,8 @@ class step_timing:
 _ANKLES = ("left_ankle_roll_link", "right_ankle_roll_link")
 
 
-def foot_spacing(env: ManagerBasedRlEnv, command_name: str, std: float, kind: str = "gauss"
-                 ) -> torch.Tensor:
+def foot_spacing(env: ManagerBasedRlEnv, command_name: str, std: float, kind: str = "gauss",
+                 axis: str = "both") -> torch.Tensor:
     """Where the feet are relative to each other while the export has both down (double
     support, and standing): the left ankle minus the right, in the direction of travel --
     stance width and step length -- vs the export's. 0 when the export has a foot in the
@@ -233,7 +250,11 @@ def foot_spacing(env: ManagerBasedRlEnv, command_name: str, std: float, kind: st
 
     Step 9: feet were placed unevenly. Nothing scored it: feet were scored only relative to
     the pelvis (10 cm tolerance), so a pelvis swaying more than the export's (it must, to
-    balance) dragged the feet's places with it."""
+    balance) dragged the feet's places with it.
+
+    `axis`: "both", or "forward" only (step length). Step 13: people balance sideways mainly
+    by placing each step a little wider or narrower (Bruijn & van Dieen 2018); scored
+    strictly sideways too, the robot could only correct with a quick extra tap."""
     g = _gait(env, command_name)
     ids = getattr(g, "_ankle_ids", None)
     if ids is None:
@@ -247,7 +268,8 @@ def foot_spacing(env: ManagerBasedRlEnv, command_name: str, std: float, kind: st
     c, s = torch.cos(h), torch.sin(h)
     d_travel = torch.stack((c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1]), -1)
     want = g.target["body_pos"][:, ref[0], :2] - g.target["body_pos"][:, ref[1], :2]
-    e = ((d_travel - want) ** 2).sum(-1)
+    diff = d_travel - want
+    e = diff[:, 0] ** 2 if axis == "forward" else (diff**2).sum(-1)
     if kind == "l1":
         e = e.sqrt()
     both = g.ref_contact.all(-1).float()

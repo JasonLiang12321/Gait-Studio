@@ -17,6 +17,7 @@ Mirroring, per observation term (pelvis frame: x forward, y left, z up):
   gait_phase (sin, cos 2πφ)         φ -> φ + 0.5 (the other foot leads): both negate
   foot_* (critic)                   left <-> right; forces: y -> -y as well
 
+A term with history (step 11) is that many copies of its layout, each mirrored alike.
 An observation term not listed here is an error: adding an observation means deciding
 how it mirrors.
 
@@ -63,25 +64,29 @@ def _group_map(env, group: str, device) -> tuple[torch.Tensor, torch.Tensor]:
     om = env.observation_manager
     j_index, j_sign = _joint_map(device)
     idx, sgn, at = [], [], 0
-    for name, dims in zip(om.active_terms[group], om.group_obs_term_dim[group], strict=True):
+    cfgs = om._group_obs_term_cfgs[group]
+    for name, dims, tc in zip(om.active_terms[group], om.group_obs_term_dim[group], cfgs,
+                              strict=True):
         n = dims[0]
-        r = torch.arange(at, at + n, device=device)
+        hist = max(tc.history_length, 1) if tc.flatten_history_dim else 1
+        k = n // hist  # one step's values; a history is `hist` such blocks, oldest first
+        r = torch.arange(k, device=device)
         if name in _VECTOR:
-            idx.append(r)
-            sgn.append(torch.tensor(_VECTOR[name], dtype=torch.float32, device=device))
+            i, s = r, torch.tensor(_VECTOR[name], dtype=torch.float32, device=device)
         elif name in _JOINTS:
-            idx.append(at + j_index)
-            sgn.append(j_sign)
+            i, s = j_index, j_sign
         elif name in _FEET:  # (left, right)
-            idx.append(r.flip(0))
-            sgn.append(torch.ones(n, device=device))
+            i, s = r.flip(0), torch.ones(k, device=device)
         elif name in _FEET_XYZ:  # (left xyz, right xyz)
-            idx.append(torch.cat((r[3:], r[:3])))
-            sgn.append(torch.tensor((1, -1, 1, 1, -1, 1), dtype=torch.float32, device=device))
+            i = torch.cat((r[3:], r[:3]))
+            s = torch.tensor((1, -1, 1, 1, -1, 1), dtype=torch.float32, device=device)
         else:
             raise KeyError(f"observation '{name}' has no mirror rule (gait_studio/rl/symmetry.py)")
-        if len(idx[-1]) != n:
-            raise ValueError(f"observation '{name}': {n} values, mirror rule for {len(idx[-1])}")
+        if len(i) != k or k * hist != n:
+            raise ValueError(f"observation '{name}': {n} values, mirror rule for {len(i)}"
+                             f" x {hist}")
+        idx += [at + b * k + i for b in range(hist)]
+        sgn += [s] * hist
         at += n
     return torch.cat(idx), torch.cat(sgn)
 

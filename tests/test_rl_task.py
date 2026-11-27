@@ -406,6 +406,10 @@ def test_holds_line_averages_drift(env):
     import torch
     g = env.command_manager.get_term("gait")
     _step(env, 150, vx=0.0)
+    # (step 12: no-drift subtracts the export's own sway; this test drives the robot's
+    # sideways velocity itself, so the reference is held without any -- it could still be
+    # stepping from an earlier test)
+    g.target["pelvis_lin_vel"] = torch.zeros_like(g.target["pelvis_lin_vel"])
     term = env.reward_manager._term_cfgs[env.reward_manager._term_names.index("trust_no_drift")]
     term.func.reset()
     import math
@@ -507,9 +511,10 @@ def test_mirror_terms(env):
     want = Robot.load().mirror_joints(q)
     got = mirror_actions(torch.as_tensor(q, dtype=torch.float32)[None])[0].numpy()
     np.testing.assert_allclose(got, want, atol=1e-6)
-    j = at["joint_pos"]
-    np.testing.assert_allclose(m[0, j].cpu().numpy(),
-                               Robot.load().mirror_joints(x[0, j].cpu().numpy()), atol=1e-6)
+    j = at["joint_pos"]  # step 11: a history of joint vectors, each mirrored alike
+    xj, mj = x[0, j].cpu().numpy().reshape(-1, 29), m[0, j].cpu().numpy().reshape(-1, 29)
+    for b in range(len(xj)):
+        np.testing.assert_allclose(mj[b], Robot.load().mirror_joints(xj[b]), atol=1e-6)
 
 
 def test_reference_is_mirror_symmetric(reference):
@@ -773,3 +778,208 @@ def test_l1_kernel_is_steep_at_zero():
     e = torch.tensor(0.01)  # e.g. 1 cm with a 0.1 tolerance
     assert 1 - float(kernel(e, 0.1, "l1")) > 0.09
     assert 1 - float(kernel(e**2, 0.1, "gauss")) < 0.011
+
+
+# -- step 11: sim-to-real ---------------------------------------------------------------------
+
+
+def test_actor_sees_only_real_sensors_with_history(reference):
+    from gait_studio.rl import sim2real
+    from gait_studio.rl.task import env_cfg
+    cfg = env_cfg(reference)
+    actor, critic = cfg.observations["actor"].terms, cfg.observations["critic"].terms
+    assert "base_lin_vel" not in actor and "base_lin_vel" in critic
+    for name in sim2real.HISTORY_TERMS:
+        assert actor[name].history_length == sim2real.HISTORY
+        assert critic[name].history_length == 0  # the critic is not deployed: no history
+    assert actor["command"].history_length == 0 and actor["gait_phase"].history_length == 0
+
+
+def test_command_latency_and_randomisation(reference):
+    from gait_studio.rl import sim2real
+    from gait_studio.rl.task import env_cfg
+    cfg = env_cfg(reference)
+    for a in cfg.scene.entities["robot"].articulation.actuators:
+        assert (a.delay_min_lag, a.delay_max_lag) == sim2real.DELAY
+    assert cfg.events["foot_friction"].params["ranges"] == (0.3, 1.6)
+    for k in ("foot_solref", "pd_gains", "armature", "joint_friction"):
+        assert cfg.events[k].mode == "startup"
+    # the shared mjlab constants are untouched (copies were changed)
+    from mjlab.asset_zoo.robots.unitree_g1 import g1_constants as c
+    assert c.G1_ACTUATOR_ANKLE.delay_max_lag == 0
+
+
+def test_randomisation_in_the_sim(env):
+    """Each robot gets its own gains (arms within 10 %, legs within 20 %), rotor inertia,
+    joint friction and foot contact softness; the history fills with real steps."""
+    import torch
+    m = env.sim.model
+    rb = env.scene["robot"]
+    default = env.sim.get_default_field("actuator_gainprm")[:, 0]
+    for act in rb.actuators:
+        ids = act.global_ctrl_ids
+        ratio = m.actuator_gainprm[:, ids, 0] / default[ids]
+        arm = any(k in " ".join(act.target_names) for k in ("shoulder", "elbow", "wrist"))
+        lo, hi = (0.9, 1.1) if arm else (0.8, 1.2)
+        assert float(ratio.min()) >= lo - 1e-5 and float(ratio.max()) <= hi + 1e-5
+        assert float(ratio.std()) > 0.01  # robots differ
+    v = rb.indexing.joint_v_adr
+    fl = m.dof_frictionloss[:, v]
+    assert float(fl.min()) >= 0.05 - 1e-6 and float(fl.max()) <= 0.25 + 1e-6
+    feet = env.cfg.events["foot_solref"].params["asset_cfg"].geom_names
+    gid = rb.indexing.geom_ids[rb.find_geoms(feet)[0]]
+    sr = m.geom_solref[:, gid]
+    assert float(sr[..., 0].min()) >= 0.015 - 1e-6 and float(sr[..., 0].max()) <= 0.03 + 1e-6
+    assert float((sr[:, :, 0] - sr[:, :1, 0]).abs().max()) == 0.0  # shared per robot
+    _step(env, 10, vx=0.4)
+    om = env.observation_manager
+    names, dims = om.active_terms["actor"], om.group_obs_term_dim["actor"]
+    obs = om.compute()["actor"]
+    at = 0
+    for n_, d in zip(names, dims):
+        if n_ == "joint_pos":
+            h = obs[:, at:at + d[0]].reshape(env.num_envs, -1, 29)
+            assert h.shape[1] == 5 and not torch.allclose(h[:, 0], h[:, -1])
+        at += d[0]
+
+
+# -- step 12: no balancing by extra steps -----------------------------------------------------
+
+
+def _fake_clock_env(n=1, rate=0.5, dt=0.02):
+    """A stand-in env / gait command for the step clock: the clock runs at `rate` cycles/s."""
+    from types import SimpleNamespace as NS
+    import torch
+    g = NS(phase=torch.zeros(n), v_ref=torch.full((n,), 0.3), turn_in_place=torch.zeros(n),
+           cfg=NS(twist_command="twist"),
+           robot=NS(data=NS(root_link_lin_vel_w=torch.zeros(n, 3))),
+           ref=NS(liftoff_at=lambda v: torch.full_like(v, 0.6), in_place=None))
+    env = NS(num_envs=n, device="cpu", step_dt=dt, common_step_counter=0,
+             command_manager=NS(get_command=lambda name: torch.zeros(n, 3),
+                                get_term=lambda name: g))
+    return env, g, rate
+
+
+def _run_feet(env, g, rate, pattern):
+    """Drive the short-step penalty through a contact pattern [(left_on, right_on), ...];
+    returns its value per step."""
+    import torch
+    from gait_studio.rl import rhythm
+    sensor = type("S", (), {})()
+    env.scene = {"feet": sensor}
+    pen = rhythm.no_short_steps(None, env)
+    pen.reset()
+    out = []
+    for on in pattern:
+        env.common_step_counter += 1
+        g.phase = (g.phase + rate * env.step_dt) % 1.0
+        sensor.data = type("D", (), {"found": torch.tensor([on], dtype=torch.float32)})()
+        out.append(float(pen(env, "gait", "feet")[0]))
+    return out
+
+
+def _walk_pattern(cycles, steps_per_cycle=100, lo=0.6, right_shift=0.5):
+    """Contacts of an even walk: each foot down for `lo` of the cycle, right half a cycle on."""
+    out = []
+    for k in range(int(cycles * steps_per_cycle)):
+        u = (k / steps_per_cycle) % 1.0
+        out.append((u < lo, ((u - right_shift) % 1.0) < lo))
+    return out
+
+
+def test_even_walk_is_not_penalised():
+    env, g, rate = _fake_clock_env()
+    assert max(_run_feet(env, g, rate, _walk_pattern(4))) == 0.0
+
+
+def test_tap_is_penalised_until_the_next_touchdown():
+    env, g, rate = _fake_clock_env()
+    walk = _walk_pattern(3)
+    tap = [(False, True)] * 5 + [(True, True)] * 10  # left lifts for 0.1 s and lands again
+    p = _run_feet(env, g, rate, walk[:-40] + tap + walk[-25:])
+    assert max(p) > 0.5
+    assert sum(x > 0.5 for x in p) >= 20  # held until that foot's next touchdown
+
+
+def test_bounce_is_not_a_step():
+    env, g, rate = _fake_clock_env()
+    walk = _walk_pattern(3)
+    k = 210  # left has just landed (cycle 2): its heel bounces up for 1 step
+    pat = walk[:k] + [(False, walk[k][1])] + walk[k + 1:]
+    assert max(_run_feet(env, g, rate, pat)) == 0.0
+
+
+def test_rhythm_terms_registered(reference):
+    from gait_studio.rl.task import env_cfg
+    cfg = env_cfg(reference)
+    assert cfg.rewards["trust_no_short_steps"].weight < 0
+    assert "uneven_step" not in cfg.terminations  # tried, removed (the user's call)
+    assert "style_pelvis_sway" not in cfg.rewards  # balance through the loose joints
+
+
+# -- step 13: balance by foot placement --------------------------------------------------------
+
+
+def test_foot_spacing_strict_is_step_length_only(env):
+    """The strict spacing term scores step length only: a foot landing 3 cm wider costs it
+    nothing (people balance sideways by foot placement), 3 cm longer does; the wide term
+    still holds the width."""
+    import torch
+    g = env.command_manager.get_term("gait")
+    _step(env, 60, vx=0.6)
+    for _ in range(100):
+        if bool((g.ref_contact.all(-1) & (g.turn_in_place == 0)).any()):
+            break
+        _step(env, 1, vx=0.6)
+    _hold(env, 0.6, 0.0)
+    _pose_robot_as_reference(env, 0.0)
+    both = g.ref_contact.all(-1) & (g.turn_in_place == 0)
+    base = _style(env, "style_foot_spacing")[both]
+    base_wide = _style(env, "style_foot_spacing_wide")[both]
+    left = g.ref.body_names.index("left_ankle_roll_link")  # shift where the export puts it
+    for dxy, strict_drops in (((0.0, 0.03), False), ((0.03, 0.0), True)):
+        orig = g.target["body_pos"].clone()
+        g.target["body_pos"][:, left, 0] += dxy[0]
+        g.target["body_pos"][:, left, 1] += dxy[1]
+        s, w = _style(env, "style_foot_spacing")[both], _style(env, "style_foot_spacing_wide")[both]
+        g.target["body_pos"] = orig
+        if strict_drops:
+            assert float((base - s).min()) > 0.3
+        else:
+            torch.testing.assert_close(s, base, atol=1e-5, rtol=0)
+            assert float((base_wide - w).min()) > 0.0
+
+
+def test_rhythm_metrics_per_group(reference):
+    from gait_studio.rl import rhythm
+    from gait_studio.rl.task import env_cfg
+    m = env_cfg(reference).metrics
+    for group in rhythm.GROUPS:
+        for kind in ("taps", "limps", "asymmetry"):
+            t = m[f"rhythm_{group}_{kind}"]
+            assert t.func is rhythm.rhythm_metric and t.reduce == "last"
+
+
+def test_rhythm_metric_counts_taps_in_its_group():
+    """Fed the step clock of a walk with a tap, the slow group's tap rate rises above 0 and
+    the walking group's stays 0 (the robot walks slowly here)."""
+    import torch
+    from gait_studio.rl import rhythm
+    env, g, rate = _fake_clock_env()
+    g.v_ref = torch.full((1,), 0.1)
+    walk = _walk_pattern(3)
+    # left lands at sample 200, lifts again for 0.12 s and lands: a double tap
+    pat = walk[:205] + [(False, walk[k][1]) for k in range(205, 211)] + walk[211:]
+    sensor = type("S", (), {})()
+    env.scene = {"feet": sensor}
+    pen = rhythm.no_short_steps(None, env)
+    pen.reset()
+    slow, fast = rhythm.rhythm_metric(None, env), rhythm.rhythm_metric(None, env)
+    for on in pat:
+        env.common_step_counter += 1
+        g.phase = (g.phase + rate * env.step_dt) % 1.0
+        sensor.data = type("D", (), {"found": torch.tensor([on], dtype=torch.float32)})()
+        pen(env, "gait", "feet")
+        a = slow(env, "gait", "slow", "taps")
+        b = fast(env, "gait", "walk", "taps")
+    assert float(a[0]) > 0 and float(b[0]) == 0
