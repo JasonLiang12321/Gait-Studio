@@ -343,6 +343,7 @@ Device and environment count are options, not fixed (`--gpu-ids`, `--env.scene.n
 
 ```
 uv run gait-train  --reference exports/my_walk.npz [--agent.max-iterations 10000 ...]
+uv run gait-roa    --reference exports/my_walk.npz [--teacher-iters 10000 ...]
 uv run gait-eval   --reference exports/my_walk.npz [--checkpoint PATH]
 uv run gait-teleop --reference exports/my_walk.npz [--checkpoint PATH]
 uv run gait-play   --reference exports/my_walk.npz --viewer viser --checkpoint-file PATH
@@ -352,6 +353,17 @@ uv run gait-play   --reference exports/my_walk.npz --viewer viser --checkpoint-f
   checkpoints go to `logs/rsl_rl/gait_style_<export>/`. Metrics go to wandb, project
   `gait-style`, tagged with the export's name and fingerprint (`--agent.logger tensorboard`
   for offline).
+- **gait-roa:** the full step-16 training for a real G1, in one go:
+  - **Teacher** (10000 iterations): sees the simulator's true velocity, with command delay and
+    randomised physics.
+  - **Distill** (1500): a student with only the robot's own sensors and 0.34 s of history
+    learns to act like the teacher.
+  - **Fine-tune** (7000): PPO on the student.
+
+  Each stage is a gait-train run (`roa_teacher`, `roa_distill`, `roa_finetune`) and hands its
+  checkpoint to the next. `--teacher PATH` / `--student PATH` reuse a finished stage;
+  options after these go to every gait-train run. To play, drive or evaluate the result, put
+  `GAIT_ROA_STAGE=student` in front of gait-teleop / gait-eval / gait-play.
 - **gait-eval:** rolls a checkpoint (default: the newest for that export) out at fixed
   commands and prints, per speed band, the achieved speed and turn, falls, the style error
   (joint degrees, key-body cm, pelvis height, contact match) and standing foot drift.

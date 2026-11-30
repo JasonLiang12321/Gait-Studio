@@ -20,6 +20,7 @@ dev = ["pytest>=8", "ruff"]
 [project.scripts]
 gait-studio = "gait_studio.app:main"
 gait-train = "gait_studio.rl.cli:train"
+gait-roa = "gait_studio.rl.cli:roa"
 gait-play = "gait_studio.rl.cli:play"
 gait-eval = "gait_studio.rl.evaluate:main"
 gait-teleop = "gait_studio.rl.teleop:main"

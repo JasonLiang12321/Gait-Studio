@@ -68,11 +68,13 @@ def _legs_weight(g: GaitCommand) -> torch.Tensor:
 
 
 def joint_pos(env: ManagerBasedRlEnv, command_name: str, group: str, std: float,
-              kind: str = "gauss") -> torch.Tensor:
+              kind: str = "gauss", reduce: str = "mean") -> torch.Tensor:
     """Joint angles vs the reference. `group`: legs, legs_shape, legs_balance (hip yaw fades
     out with the turn rate; relaxed while turning in place), waist, arms, or upper (waist and
     arms). `kind`: "gauss" -- mean squared error, exp(-e / std^2) -- or "l1" -- mean absolute
-    error, exp(-e / std), as MimicLite (`kernel`)."""
+    error, exp(-e / std), as MimicLite (`kernel`). `reduce` (waist / arms / upper): "mean"
+    over the group's joints, or "max" -- its worst joint (step 16: a mean over 14 arm joints
+    let two wrists stay 10-23 deg off for a small share of it)."""
     g = _gait(env, command_name)
     d = g.robot.data.joint_pos - g.target["joint_pos"]
     err = d.abs() if kind == "l1" else d**2
@@ -87,7 +89,8 @@ def joint_pos(env: ManagerBasedRlEnv, command_name: str, group: str, std: float,
                 w[:, idx.index(j)] = 1.0 - turning
         e = (w * err).sum(-1) / w.sum(-1).clamp(min=1e-6)
         return _legs_weight(g) * kernel(e, std, kind)
-    return kernel(err[:, GROUPS[group]].mean(-1), std, kind)
+    e = err[:, GROUPS[group]]
+    return kernel(e.amax(-1) if reduce == "max" else e.mean(-1), std, kind)
 
 
 def joint_vel(env: ManagerBasedRlEnv, command_name: str, std: float) -> torch.Tensor:

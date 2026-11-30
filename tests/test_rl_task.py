@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from pathlib import Path
 
 from gait_studio import gait as G
 from gait_studio.defaults import DEFAULT_PATH
@@ -920,10 +921,9 @@ def test_rhythm_terms_registered(reference):
 # -- step 13: balance by foot placement --------------------------------------------------------
 
 
-def test_foot_spacing_strict_is_step_length_only(env):
-    """The strict spacing term scores step length only: a foot landing 3 cm wider costs it
-    nothing (people balance sideways by foot placement), 3 cm longer does; the wide term
-    still holds the width."""
+def test_foot_spacing_strict_scores_width_and_length(env):
+    """Step 16 (step 10 again): the strict spacing term scores a foot landing 3 cm wider as
+    much as 3 cm longer (step 13's length-only version is undone)."""
     import torch
     g = env.command_manager.get_term("gait")
     _step(env, 60, vx=0.6)
@@ -937,7 +937,7 @@ def test_foot_spacing_strict_is_step_length_only(env):
     base = _style(env, "style_foot_spacing")[both]
     base_wide = _style(env, "style_foot_spacing_wide")[both]
     left = g.ref.body_names.index("left_ankle_roll_link")  # shift where the export puts it
-    for dxy, strict_drops in (((0.0, 0.03), False), ((0.03, 0.0), True)):
+    for dxy, strict_drops in (((0.0, 0.03), True), ((0.03, 0.0), True)):
         orig = g.target["body_pos"].clone()
         g.target["body_pos"][:, left, 0] += dxy[0]
         g.target["body_pos"][:, left, 1] += dxy[1]
@@ -983,3 +983,103 @@ def test_rhythm_metric_counts_taps_in_its_group():
         a = slow(env, "gait", "slow", "taps")
         b = fast(env, "gait", "walk", "taps")
     assert float(a[0]) > 0 and float(b[0]) == 0
+
+
+# --- step 16: MimicLite's teacher-student stages (roa.py)
+
+def test_roa_teacher_sees_step10_obs_with_real_physics(reference, monkeypatch):
+    from gait_studio.rl import roa, sim2real
+    from gait_studio.rl.task import env_cfg
+    monkeypatch.setenv("GAIT_ROA_STAGE", "teacher")
+    cfg = env_cfg(reference)
+    actor = cfg.observations["actor"].terms
+    assert "base_lin_vel" in actor and "teacher" not in cfg.observations
+    assert all(actor[n].history_length == 0 for n in sim2real.HISTORY_TERMS)
+    for a in cfg.scene.entities["robot"].articulation.actuators:
+        assert (a.delay_min_lag, a.delay_max_lag) == sim2real.DELAY
+    assert "pd_gains" in cfg.events
+    assert roa.runner_cls() is roa.GaitRunner
+
+
+def test_roa_student_and_teacher_groups(reference, monkeypatch):
+    from gait_studio.rl import roa, sim2real
+    from gait_studio.rl.task import env_cfg
+    monkeypatch.setenv("GAIT_ROA_STAGE", "teacher")
+    teacher_terms = env_cfg(reference).observations["actor"].terms
+    monkeypatch.setenv("GAIT_ROA_STAGE", "distill")
+    cfg = env_cfg(reference)
+    student, teacher = cfg.observations["actor"].terms, cfg.observations["teacher"].terms
+    assert "base_lin_vel" not in student
+    assert all(student[n].history_length == roa.HISTORY for n in sim2real.HISTORY_TERMS)
+    assert list(teacher) == list(teacher_terms)  # the teacher's own layout, as trained
+    assert all(t.history_length == 0 for t in teacher.values())
+    assert roa.runner_cls() is roa.DistillRunner
+    monkeypatch.setenv("GAIT_ROA_STAGE", "finetune")
+    cfg = env_cfg(reference)
+    assert "teacher" not in cfg.observations and roa.runner_cls() is roa.FinetuneRunner
+    ft = cfg.observations["actor"].terms
+    monkeypatch.setenv("GAIT_ROA_STAGE", "student")  # playback: the student's view, plainly
+    cfg = env_cfg(reference)
+    assert list(cfg.observations["actor"].terms) == list(ft)
+    assert all(cfg.observations["actor"].terms[n].history_length == roa.HISTORY
+               for n in sim2real.HISTORY_TERMS)
+    from gait_studio.rl.symmetry import GaitRunner
+    assert roa.runner_cls() is GaitRunner
+
+
+def test_roa_unknown_stage(monkeypatch):
+    import pytest as _pt
+    from gait_studio.rl import roa
+    monkeypatch.setenv("GAIT_ROA_STAGE", "studnet")
+    with _pt.raises(ValueError):
+        roa.stage()
+
+
+def test_upper_worst_joint_term(env):
+    """Step 16: one wrist 0.4 rad off barely moves the mean arm term but drops the worst-
+    joint term to 0.14; the reference pose scores ~1 on it."""
+    g = env.command_manager.get_term("gait")
+    _step(env, 60, vx=0.1)
+    _hold(env, 0.1, 0.0)
+    _pose_robot_as_reference(env, 0.0)
+    assert float(_style(env, "style_joints_upper_worst").min()) > 0.99
+    q = g.target["joint_pos"].clone()
+    wy = g.robot.joint_names.index("left_wrist_yaw_joint")
+    q[:, wy] += 0.4
+    g.robot.write_joint_state_to_sim(q, g.target["joint_vel"].clone())
+    env.sim.forward()
+    assert float(_style(env, "style_joints_upper_worst").max()) < 0.2
+    assert float(_style(env, "style_joints_arms").min()) > 0.7
+
+
+def test_tight_slip_term(reference):
+    """Step 16: a third, tight l1 slip term (0.03 m/s), bounded like the others."""
+    from gait_studio.rl.task import TRUST_REWARDS, env_cfg
+    cfg = env_cfg(reference)
+    t = cfg.rewards["trust_no_slip_tight"]
+    assert t.weight > 0 and t.params["kind"] == "l1"
+    assert t.params["std"] < TRUST_REWARDS["trust_no_slip_strict"][2]["std"]
+
+
+def test_gait_roa_chains_the_stages(reference, monkeypatch, tmp_path):
+    """gait-roa runs teacher, distill, finetune in order, each handed the previous stage's
+    checkpoint; --teacher / --student skip stages."""
+    import subprocess
+    import sys
+    from gait_studio.rl import cli
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, env, check: calls.append(
+        (env["GAIT_ROA_STAGE"], env.get("GAIT_ROA_TEACHER"), env.get("GAIT_ROA_STUDENT"),
+         cmd[cmd.index("--agent.max-iterations") + 1], cmd[-1])))
+    monkeypatch.setattr(cli, "_last_checkpoint", lambda ref, run: tmp_path / f"{run}.pt")
+    monkeypatch.setattr(sys, "argv", ["gait-roa", "--reference", str(reference),
+                                      "--distill-iters", "7", "--gpu-ids", "0"])
+    cli.roa()
+    t, d = str(tmp_path / "roa_teacher.pt"), str(tmp_path / "roa_distill.pt")
+    assert calls == [("teacher", None, None, "10000", "0"), ("distill", t, None, "7", "0"),
+                     ("finetune", t, d, "7000", "0")]
+    calls.clear()
+    monkeypatch.setattr(sys, "argv", ["gait-roa", "--reference", str(reference),
+                                      "--teacher", t, "--student", d])
+    cli.roa()
+    assert [c[0] for c in calls] == ["finetune"] and calls[0][2] == str(Path(d).resolve())

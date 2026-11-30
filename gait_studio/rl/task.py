@@ -67,6 +67,13 @@ Step 15: arms and waist get three levels -- wide (upper 0.25), middle (0.1 / 0.0
 and strict (0.035 / 0.02): a strict-only twin at the trained error paid ~0 early (the arms
 learned slowly); the middle one steers until they are close. Their total weight is unchanged.
 
+Step 16 (roa.py): MimicLite's teacher -> student -> fine-tune. Ablations showed step 11's
+observations alone (not delay, not randomised physics) broke turning in place; a teacher with
+step 10's observations learns it, and the real-sensor student learns from the teacher. Steps
+13-15's reward changes answered step 11's problems and, in the teacher, pulled the look off
+step 10 (wide legs, toes out, 10 cm sway, bent wrists): the rewards are step 10's again, plus
+step 12's short-step penalty (no balancing by extra steps).
+
 Device and environment count are not fixed here: training runs on whatever mjlab picks
 (`--gpu-ids`, CPU when no GPU is visible) with `--env.scene.num-envs` environments.
 """
@@ -89,7 +96,7 @@ from mjlab.tasks.velocity.config.g1.env_cfgs import unitree_g1_flat_env_cfg
 from mjlab.tasks.velocity.config.g1.rl_cfg import unitree_g1_ppo_runner_cfg
 from mjlab.tasks.velocity.mdp import UniformVelocityCommandCfg
 
-from gait_studio.rl import rhythm, sim2real, style_rewards, trust_rewards
+from gait_studio.rl import rhythm, roa, sim2real, style_rewards, trust_rewards
 from gait_studio.rl.gait_command import GaitCommandCfg
 from gait_studio.rl.symmetry import GaitRunner
 from gait_studio.rl.velocity_command import StyleVelocityCommandCfg
@@ -124,9 +131,11 @@ STYLE_REWARDS = {
     # kernel (steepest at 0): hip pitch + knee (the step's shape) strict; hip roll / yaw and
     # ankles (where a robot shifts weight and pressure) loose -- room for the small changes
     # that make the generated motion physically possible
-    # step 14: strict twins at the median error (0.045 / 0.019 / 0.032 rad measured): the
-    # kernel's slope at error e is largest for std = e (was 0.1 / 0.05 / 0.1: loose)
-    "style_joints_legs_shape": ("joint_pos", 1.0, {"group": "legs_shape", "std": 0.05,
+    # (steps 13-15 changed five terms here to fix what step 11's observations caused; with
+    # step 16's teacher those problems are gone at their source and the changes steered the
+    # teacher off step 10's look -- wide legs, toes out, 10 cm sway, bent wrists -- so
+    # step 16 is step 10's rewards again, plus step 12's short-step penalty)
+    "style_joints_legs_shape": ("joint_pos", 1.0, {"group": "legs_shape", "std": 0.1,
                                                    "kind": "l1"}),  # rad, mean |error|
     "style_joints_legs_balance": ("joint_pos", 0.5, {"group": "legs_balance", "std": 0.3,
                                                      "kind": "l1"}),  # rad
@@ -134,17 +143,15 @@ STYLE_REWARDS = {
     # step 8: strict waist / arms companions (the 0.25 rad term over all 17 joints let the
     # waist twist the wrong way and the wrists bend for ~2 % of it; alone, strict terms pay 0
     # from scratch -- the wide one keeps the gradient)
-    "style_joints_waist": ("joint_pos", 0.25, {"group": "waist", "std": 0.02,
-                                               "kind": "l1"}),  # rad (step 10: l1)
-    "style_joints_arms": ("joint_pos", 0.5, {"group": "arms", "std": 0.035,
+    "style_joints_waist": ("joint_pos", 0.5, {"group": "waist", "std": 0.05,
+                                              "kind": "l1"}),  # rad (step 10: l1)
+    "style_joints_arms": ("joint_pos", 1.0, {"group": "arms", "std": 0.1,
                                              "kind": "l1"}),  # rad (step 10: l1, 0.5 -> 1)
-    # step 15: a middle level for the arms and waist. Strict only at the trained policy's
-    # error (above), they paid ~0 while the error was still ~5 deg (2.5 std out: flat) and
-    # the arms barely learned; the old tolerance sits at the steep part then
-    "style_joints_waist_mid": ("joint_pos", 0.25, {"group": "waist", "std": 0.05,
-                                                   "kind": "l1"}),  # rad
-    "style_joints_arms_mid": ("joint_pos", 0.5, {"group": "arms", "std": 0.1,
-                                                 "kind": "l1"}),  # rad
+    # step 16: the worst waist / arm joint (the ROA policies held the wrists 10-23 deg off at
+    # slow walks and turning in place, for balance under delay and randomised physics -- the
+    # mean terms above priced it at a few %); l1 at 0.2 rad: still steep at 0.4 rad
+    "style_joints_upper_worst": ("joint_pos", 1.0, {"group": "upper", "std": 0.2,
+                                                    "kind": "l1", "reduce": "max"}),  # rad
     "style_joint_vel": ("joint_vel", 0.2, {"std": 2.0}),  # rad/s
     "style_bodies_legs": ("body_pos", 1.0, {"group": "legs", "std": 0.1}),  # m
     "style_bodies_upper": ("body_pos", 0.5, {"group": "upper", "std": 0.1}),  # m
@@ -166,16 +173,9 @@ STYLE_REWARDS = {
     # most; the absolute timing (above) supports
     "style_step_symmetry": ("step_symmetry", 2.0, {"sensor_name": "feet_ground_contact",
                                                    "std": 0.05}),  # cycles, l1
-    # step 14: a wide twin at the 90th-percentile miss (~0.4 cycle: limps): at 0.05 alone a
-    # limp sat on the flat tail, a less bad limp earned nothing
-    "style_step_symmetry_wide": ("step_symmetry", 1.0, {"sensor_name": "feet_ground_contact",
-                                                        "std": 0.25}),  # cycles, l1
     # step 9: where the feet land relative to each other (width, step length) while the
     # export has both down; strict plus a wide twin (a strict term alone pays 0 from scratch)
-    # (step 13: the strict one scores step length only -- the feet may land a few cm wider or
-    # narrower to balance, as people do, instead of tapping; the wide one keeps the width)
-    "style_foot_spacing": ("foot_spacing", 1.0, {"std": 0.03, "kind": "l1",
-                                                 "axis": "forward"}),  # m (step 10)
+    "style_foot_spacing": ("foot_spacing", 1.0, {"std": 0.03, "kind": "l1"}),  # m (step 10)
     "style_foot_spacing_wide": ("foot_spacing", 0.5, {"std": 0.1}),  # m
 }
 
@@ -192,6 +192,11 @@ TRUST_REWARDS = {
     "trust_no_slip_strict": ("no_slip", 1.0,
                              {"sensor_name": "feet_ground_contact", "std": 0.1,
                               "kind": "l1"}),  # m/s, sum |v| (step 10: l1)
+    # step 16: a tight one -- under sensor and action noise the stance feet slide 1-2 cm a
+    # step at a few cm/s, where the 0.1 terms are nearly flat
+    "trust_no_slip_tight": ("no_slip", 1.0,
+                            {"sensor_name": "feet_ground_contact", "std": 0.03,
+                             "kind": "l1"}),  # m/s, sum |v|
     "trust_no_drift": ("holds_line", 1.0, {"axis": "side", "std": 0.03}),  # m/s, ~1 s average
     "trust_no_veer": ("holds_line", 1.0, {"axis": "yaw", "std": 0.05}),  # rad/s, ~1 s average
 }
@@ -257,7 +262,9 @@ def env_cfg(reference: str | Path, play: bool = False) -> ManagerBasedRlEnvCfg:
 
     # Step 11: what a real G1 changes (sim2real.py): real-sensor observations with history,
     # command latency, randomised motors and contacts.
-    if os.environ.get("GAIT_SIM2REAL", "1") != "0":  # 0: step 10's setup (to measure its
+    if roa.stage():  # step 16: MimicLite's teacher-student stages (roa.py)
+        roa.apply(cfg, roa.stage())
+    elif os.environ.get("GAIT_SIM2REAL", "1") != "0":  # 0: step 10's setup (to measure its
         # checkpoints -- the golden baseline -- with today's scripts); GAIT_SIM2REAL_SKIP:
         # parts left out for ablations ("obs,delay,physics")
         skip = tuple(x for x in os.environ.get("GAIT_SIM2REAL_SKIP", "").split(",") if x)
@@ -301,5 +308,6 @@ def register(reference: str | Path, teleop: bool = False) -> str:
     register_mjlab_task(task_id=TASK_ID, env_cfg=env_cfg(reference),
                         play_env_cfg=play,
                         rl_cfg=rl_cfg(reference),
-                        runner_cls=GaitRunner)  # step 8: mirror symmetry in PPO
+                        runner_cls=roa.runner_cls())  # step 8: mirror symmetry in PPO;
+                        # step 16: the ROA stage's runner
     return TASK_ID

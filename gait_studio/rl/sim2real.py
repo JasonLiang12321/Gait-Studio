@@ -76,24 +76,25 @@ def geom_solref(env: ManagerBasedRlEnv, env_ids: torch.Tensor | None, ranges,
                            operation="abs", asset_cfg=asset_cfg, shared_random=True)
 
 
-def apply(cfg: ManagerBasedRlEnvCfg, skip: tuple[str, ...] = ()) -> None:
+def apply(cfg: ManagerBasedRlEnvCfg, skip: tuple[str, ...] = (),
+          history: int = HISTORY) -> None:
     """Add step 11 to an env config (in place; only adds and narrows, rewards untouched).
-    `skip` (ablations): any of "obs", "delay", "physics" left out."""
+    `skip` (ablations): any of "obs", "delay", "physics" left out. `history`: control steps
+    the actor sees of each sensor (step 16's student: roa.HISTORY)."""
     if "obs" not in skip:
-        _observations(cfg)
+        _observations(cfg, history)
     if "delay" not in skip:
         _delay(cfg)
     if "physics" not in skip:
         _physics(cfg)
 
 
-def _observations(cfg: ManagerBasedRlEnvCfg) -> None:
+def _observations(cfg: ManagerBasedRlEnvCfg, history: int = HISTORY) -> None:
     # 1. actor observations: real sensors, with history
     actor = cfg.observations["actor"].terms
     actor.pop("base_lin_vel", None)
     for name in HISTORY_TERMS:  # copies: the critic shares mjlab's term objects
-        actor[name] = replace(actor[name], history_length=HISTORY)
-
+        actor[name] = replace(actor[name], history_length=history)
 
 
 def _delay(cfg: ManagerBasedRlEnvCfg) -> None:
@@ -102,7 +103,6 @@ def _delay(cfg: ManagerBasedRlEnvCfg) -> None:
     robot.articulation = replace(robot.articulation, actuators=tuple(
         replace(a, delay_min_lag=DELAY[0], delay_max_lag=DELAY[1],
                 delay_update_period=DELAY_RESAMPLE) for a in robot.articulation.actuators))
-
 
 
 def _physics(cfg: ManagerBasedRlEnvCfg) -> None:
