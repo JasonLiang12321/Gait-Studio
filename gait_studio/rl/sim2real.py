@@ -14,7 +14,7 @@ randomised physics. Rewards are untouched.
    spread around the floor's (0.02, 1)).
 
 `apply` adds all three to an env config; `skip` leaves any of "obs", "delay", "physics" out.
-Target smoothing (as in MimicLite) is left out: at 200 Hz it would lag less than 2 ms.
+Target smoothing is left out: at 200 Hz it would lag less than 2 ms.
 """
 
 from __future__ import annotations

@@ -1083,3 +1083,17 @@ def test_gait_roa_chains_the_stages(reference, monkeypatch, tmp_path):
                                       "--teacher", t, "--student", d])
     cli.roa()
     assert [c[0] for c in calls] == ["finetune"] and calls[0][2] == str(Path(d).resolve())
+
+
+def test_export_history_order_and_yaml():
+    import yaml
+
+    from gait_studio.rl.export import _history_steps, to_yaml
+
+    # mjlab stacks history oldest first; the deploy classes index 0 = now
+    assert _history_steps(3) == [2, 1, 0]
+    assert _history_steps(0) == [0]
+    names = ["a", "b"]
+    text = to_yaml({"h": _history_steps(3), "j": names, "k": names})
+    assert "&" not in text and "h: [2, 1, 0]" in text
+    assert yaml.load(text, Loader=yaml.FullLoader) == {"h": [2, 1, 0], "j": names, "k": names}

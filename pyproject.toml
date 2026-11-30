@@ -12,6 +12,9 @@ dependencies = [
     "pyyaml>=6",
     # rsl_rl 5.4 passes wandb.Settings(start_method=...), which wandb 0.29+ rejects
     "wandb>=0.22.3,<0.29",
+    "onnxruntime>=1.32.0",
+    # the robot runtime (robot/, its own Python 3.10 env for the G1 SDK); here without the SDK
+    "gait-robot",
 ]
 
 [dependency-groups]
@@ -24,6 +27,8 @@ gait-roa = "gait_studio.rl.cli:roa"
 gait-play = "gait_studio.rl.cli:play"
 gait-eval = "gait_studio.rl.evaluate:main"
 gait-teleop = "gait_studio.rl.teleop:main"
+gait-export = "gait_studio.rl.export:main"
+gait-sim2sim = "gait_studio.rl.sim2sim:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -38,6 +43,7 @@ url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
 [tool.uv.sources]
+gait-robot = { path = "robot", editable = true }
 torch = { index = "pytorch-cu128" }
 torchvision = { index = "pytorch-cu128" }
 

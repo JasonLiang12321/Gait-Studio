@@ -1,0 +1,218 @@
+"""`gait-robot-sim`: the MuJoCo stand-in for the robot, as its own program (as ~/sim2real's
+base_sim.py). The policy program (gait-robot --robot sim) connects to it over ZMQ (link.py).
+
+    uv run gait-robot-sim deploy/<export> [--no-viewer] [--port 8090] [--noslip N]
+
+The model is the training simulator's own (gait-export's robot.mjb: one robot, the floor,
+nominal physics). What differs from training is what a deployment changes:
+
+- the motors are torque motors and the PD runs here at PD_HZ (500 Hz, the G1's low-level
+  rate) on the latest low_cmd (kp = 0, kd = 0 until a command arrives: the robot is limp);
+- the policy is another process, in real time, behind the low_state / low_cmd link;
+- the robot starts hanging from an elastic band (a gantry: a spring-damper toward a point
+  above the robot), joints at 0. In the viewer: Elastic Band > Enabled / Length, and Reset
+  (hang the robot again, at the start).
+
+The viewer (mjviser, Python >= 3.11: run this from the training environment) is optional.
+--record saves the ground truth (pelvis pose, feet) at 50 Hz when the program stops.
+"""
+
+from __future__ import annotations
+
+import argparse
+import time
+from pathlib import Path
+
+import numpy as np
+
+from gait_robot.link import SimLink
+
+PD_HZ = 500
+RECORD_HZ = 50
+VIEW_HZ = 30
+BAND_HEIGHT = 3.0  # m: the band hangs from this height above the robot
+BAND_STIFFNESS, BAND_DAMPING = 200.0, 100.0  # N/m, N s/m (as Unitree's / ~/sim2real's sim)
+HANG_HEIGHT = 1.0  # m: the pelvis at a reset (the band then settles it)
+FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
+
+
+class Sim:
+    def __init__(self, export_dir: Path, noslip: int | None = None):
+        import mujoco
+        import yaml
+
+        self.mj = mujoco
+        cfg = yaml.safe_load((export_dir / "policy.yaml").read_text())
+        self.joint_names = list(cfg["joint_names"])
+        m = self.m = mujoco.MjModel.from_binary_path(str(export_dir / "robot.mjb"))
+        m.opt.timestep = 1.0 / PD_HZ
+        if noslip is not None:
+            m.opt.noslip_iterations = int(noslip)
+        jid = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"robot/{n}")
+               for n in self.joint_names]
+        self.qadr, self.vadr = m.jnt_qposadr[jid], m.jnt_dofadr[jid]
+        self.act = [next(a for a in range(m.nu) if m.actuator_trnid[a, 0] == j) for j in jid]
+        # position actuators -> torque motors (the PD is done here, explicitly)
+        m.actuator_gainprm[self.act, 0] = 1.0
+        m.actuator_biastype[self.act] = mujoco.mjtBias.mjBIAS_NONE
+        m.actuator_biasprm[self.act] = 0.0
+        m.actuator_ctrlrange[self.act] = m.actuator_forcerange[self.act]
+        m.actuator_ctrllimited[self.act] = 1
+        g = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SENSOR, "robot/imu_ang_vel")
+        self.gyro = m.sensor_adr[g]
+        self.torso = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "robot/torso_link")
+        self.pelvis = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "robot/pelvis")
+        self.feet = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, f"robot/{n}") for n in FEET]
+        self.d = mujoco.MjData(m)
+        J = len(jid)
+        self.cmd = np.zeros(3 * J)  # q, kp, kd: limp until the policy sends
+        self.band_on, self.band_len = True, 0.0
+        self.band_point = np.zeros(3)
+        self.reset()
+
+    def reset(self) -> None:
+        mj, d = self.mj, self.d
+        mj.mj_resetData(self.m, d)
+        d.qpos[:3] = (0.0, 0.0, HANG_HEIGHT)
+        d.qpos[3:7] = (1.0, 0.0, 0.0, 0.0)
+        d.qpos[self.qadr] = 0.0
+        mj.mj_forward(self.m, d)
+        self.band_on, self.band_len = True, 0.0
+        self.band_point = np.array([0.0, 0.0, BAND_HEIGHT])
+        self.cmd[:] = 0.0
+
+    def set_band(self, on: bool, length: float | None = None) -> None:
+        if on and not self.band_on:  # hang it again where it stands
+            self.band_point = np.array([*self.d.xpos[self.torso, :2], BAND_HEIGHT])
+        self.band_on = bool(on)
+        if length is not None:
+            self.band_len = float(length)
+
+    def step(self) -> None:
+        mj, d = self.mj, self.d
+        J = len(self.qadr)
+        q_des, kp, kd = self.cmd[:J], self.cmd[J:2 * J], self.cmd[2 * J:]
+        d.ctrl[self.act] = kp * (q_des - d.qpos[self.qadr]) - kd * d.qvel[self.vadr]
+        d.xfrc_applied[self.torso] = 0.0
+        if self.band_on:
+            x, v = d.xpos[self.torso], d.cvel[self.torso, 3:6]
+            delta = self.band_point - x
+            dist = np.linalg.norm(delta)
+            u = delta / dist
+            d.xfrc_applied[self.torso, :3] = (BAND_STIFFNESS * (dist - self.band_len)
+                                              - BAND_DAMPING * float(v @ u)) * u
+        mj.mj_step(self.m, d)
+
+    def state(self):
+        d = self.d
+        return (d.qpos[self.qadr], d.qvel[self.vadr], d.qpos[3:7],
+                d.sensordata[self.gyro:self.gyro + 3])
+
+
+def serve(export_dir: Path, viewer_port: int | None, noslip: int | None = None,
+          record: Path | None = None, stop=None, ready=None) -> None:
+    """The real-time loop: PD + band + step at PD_HZ, low_state out every step, low_cmd and
+    sim_ctl in. Until Ctrl-C (or `stop` is set, for scripted runs)."""
+    sim = Sim(Path(export_dir), noslip)
+    link = SimLink()
+    J = len(sim.qadr)
+    gui = _Viewer(sim, viewer_port) if viewer_port else None
+    log = []
+    dt = sim.m.opt.timestep
+    rec_every, view_every = PD_HZ // RECORD_HZ, PD_HZ // VIEW_HZ
+    if ready is not None:
+        ready.set()
+    print(f"simulator running ({PD_HZ} Hz); waiting for gait-robot --robot sim")
+    t0, k, late = time.perf_counter(), 0, 0
+    try:
+        while stop is None or not stop.is_set():
+            c = link.command(J)
+            if c is not None:
+                sim.cmd[:] = c
+            for msg in link.controls():
+                if msg.get("reset"):
+                    sim.reset()
+                if "band" in msg or "length" in msg:
+                    sim.set_band(msg.get("band", sim.band_on), msg.get("length"))
+            if gui is not None:
+                gui.poll()
+            sim.step()
+            k += 1
+            link.publish(k, *sim.state())
+            if record is not None and k % rec_every == 0:
+                log.append((time.time(), sim.d.qpos[:7].copy(), sim.d.xpos[sim.feet].copy(),
+                            sim.band_on))
+            if gui is not None and k % view_every == 0:
+                gui.sync()
+            wait = t0 + k * dt - time.perf_counter()
+            if wait > 0:
+                time.sleep(wait)
+            else:
+                late += 1
+                if late % 500 == 1:
+                    print(f"simulator behind real time ({late} late steps)")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        link.close()
+        if record is not None and log:
+            t, q, f, b = zip(*log)
+            np.savez(record, t=np.array(t), qpos=np.array(q), feet=np.array(f),
+                     band=np.array(b))
+
+
+class _Viewer:
+    """mjviser scene plus the gantry / reset controls (as ~/sim2real's base_sim GUI)."""
+
+    def __init__(self, sim: Sim, port: int):
+        import viser
+        from mjviser import ViserMujocoScene
+
+        self.sim = sim
+        self.server = viser.ViserServer(port=port, label="gait-robot-sim")
+        self.scene = ViserMujocoScene(self.server, sim.m, num_envs=1)
+        self.scene._tracked_body_id = sim.pelvis
+        self.scene.camera_tracking_enabled = True
+        self.scene.create_visualization_gui(camera_distance=3.0)
+        gui = self.server.gui
+        self.reset = gui.add_button("Reset (hang again)")
+        self._reset_t = self.reset.update_timestamp
+        with gui.add_folder("Elastic Band"):
+            self.enabled = gui.add_checkbox("Enabled", initial_value=True)
+            self.length = gui.add_slider("Length", min=0.0, max=2.0, step=0.05,
+                                         initial_value=0.0)
+        self._shown = (sim.band_on, sim.band_len)
+        print(f"viewer: http://localhost:{port}")
+
+    def poll(self) -> None:
+        """GUI edits go to the simulator; scripted changes (sim_ctl) show in the GUI."""
+        s = self.sim
+        if self.reset.update_timestamp != self._reset_t:
+            self._reset_t = self.reset.update_timestamp
+            s.reset()
+        gui = (bool(self.enabled.value), float(self.length.value))
+        if gui != self._shown:
+            s.set_band(*gui)
+        elif (s.band_on, s.band_len) != self._shown:
+            self.enabled.value, self.length.value = s.band_on, s.band_len
+        self._shown = (s.band_on, s.band_len)
+
+    def sync(self) -> None:
+        self.scene.update_from_mjdata(self.sim.d)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="gait-robot-sim", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("export_dir", type=Path)
+    ap.add_argument("--port", type=int, default=8090, help="viewer port")
+    ap.add_argument("--no-viewer", action="store_true")
+    ap.add_argument("--noslip", type=int, default=None,
+                    help="MuJoCo no-slip iterations (default: as trained, 0)")
+    ap.add_argument("--record", type=Path, help="save the ground truth here on exit")
+    a = ap.parse_args()
+    serve(a.export_dir, None if a.no_viewer else a.port, a.noslip, a.record)
+
+
+if __name__ == "__main__":
+    main()

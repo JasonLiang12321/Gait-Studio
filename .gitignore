@@ -30,3 +30,4 @@ exports/
 .DS_Store
 
 PLAN.md
+deploy/
