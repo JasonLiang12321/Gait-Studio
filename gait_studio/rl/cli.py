@@ -1,12 +1,14 @@
-"""`gait-train` / `gait-play`: mjlab's train and play scripts for the style task.
+"""Command-line entry points for training and playing the style task.
 
     uv run gait-train --reference exports/my_walk.npz [mjlab train options]
     uv run gait-play  --reference exports/my_walk.npz [mjlab play options]
     uv run gait-roa   --reference exports/my_walk.npz [stage options] [mjlab train options]
 
-The export decides the task (speed range now; the style in later steps); everything after
-it is passed to mjlab unchanged (e.g. --agent.max-iterations 3000, --env.scene.num-envs
-2048, --gpu-ids 0, --viewer viser, --checkpoint-file ...). Logs go to
+`gait-train` and `gait-play` register the task for the given export and hand everything
+else to mjlab's train / play scripts unchanged (e.g. --agent.max-iterations 3000,
+--env.scene.num-envs 2048, --gpu-ids 0, --viewer viser, --checkpoint-file ...).
+`gait-roa` runs the teacher -> distill -> finetune stages (roa.py) as consecutive gait-train
+runs, passing each stage's last checkpoint to the next. Logs go to
 logs/rsl_rl/gait_style_<export name>/.
 """
 
@@ -47,7 +49,7 @@ def play() -> None:
     _run("gait-play", main)
 
 
-# step 16's recipe (the golden policy: teacher 10000, distill 1500, then 3000 + 2000 + 2000
+# iterations per stage (the golden policy: teacher 10000, distill 1500, then 3000 + 2000 + 2000
 # fine-tuning as the reward terms were added -- here all from the start)
 ROA_ITERS = {"teacher": 10000, "distill": 1500, "finetune": 7000}
 
@@ -62,7 +64,7 @@ def _last_checkpoint(reference: Path, run_name: str) -> Path:
 
 
 def roa() -> None:
-    """Step 16's full teacher -> student -> fine-tune training (gait_studio/rl/roa.py), each
+    """The full teacher -> student -> fine-tune training (gait_studio/rl/roa.py), each
     stage a gait-train run handing its checkpoint to the next. --teacher / --student start
     from an existing checkpoint instead (skipping the stages before)."""
     ap = argparse.ArgumentParser(prog="gait-roa", description=roa.__doc__)

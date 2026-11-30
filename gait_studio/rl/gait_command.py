@@ -5,12 +5,13 @@ Per robot, every step:
     v_ref  <- the commanded forward speed, rate-limited to ACCEL m/s² (a speed change
               eases in; the reference never jumps to another stride)
     phase  <- (phase + cadence(v_ref) * dt) % 1          random at each episode start;
-              held while standing (v_ref 0, no turn: step 6, nothing to time)
+              held while standing (v_ref 0, no turn)
     target <- Reference.lookup(v_ref, phase)              joints, pelvis, key bodies
-    ref_contact, contact_weight(v_ref), turn_in_place      for the style rewards (step 3)
+    ref_contact, contact_weight(v_ref), turn_in_place      for the style rewards
 
 The command the policy observes is (sin 2π·phase, cos 2π·phase). It reads the speed /
-turn command ("twist"), so it must come after it in the command dict.
+turn command ("twist"), so it must come after it in the command dict. With debug_vis on
+it also draws the reference as a ghost robot in the viewer.
 """
 
 from __future__ import annotations

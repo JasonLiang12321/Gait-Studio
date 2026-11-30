@@ -1,35 +1,28 @@
-"""Step 16: MimicLite's teacher-student route to a policy that runs on a real G1.
+"""Teacher -> student -> fine-tune training (MimicLite-style) for a policy that runs on a real G1.
 
-Step 11 made the acting policy learn from what a G1 measures alone (no base linear velocity,
-a short history instead), from scratch, and it learned turning in place badly: half-length
-steps that turn the foot 3-5 deg, finished by quick re-plants (ablations at 850 iterations:
-the observation change alone did it; delay and randomised physics did not). MimicLite never
-asks that of a policy from scratch. Its first stage trains a teacher that also sees what only
-a simulator knows; a student with the real sensors then learns to act like it, and is finally
-fine-tuned with PPO. Here, with rsl_rl's own pieces (GAIT_ROA_STAGE selects the stage):
+GAIT_ROA_STAGE selects the stage; each changes the env (`apply`) and the runner
+(`runner_cls`):
 
-  teacher   step 10's observations (base linear velocity, no history) with step 11's command
-            latency and randomised motors and contacts. Trained with PPO as before.
-  distill   the student -- real sensors, MimicLite's 0.34 s of history (HISTORY steps of the
-            gyro, gravity, joints, actions) -- acts, and learns the teacher's action in every
-            state it visits (rsl_rl Distillation: DAgger with behaviour cloning). The teacher
-            reads its own observation group ("teacher", step 10's actor layout).
-            GAIT_ROA_TEACHER: the teacher's checkpoint.
-  finetune  PPO on the student (actor: the student's weights; critic: the teacher's, which
-            sees the same critic observations), with mirror symmetry as in every PPO stage.
-            GAIT_ROA_TEACHER as above, GAIT_ROA_STUDENT: the distilled checkpoint -- or a
-            fine-tuned one, to fine-tune further (its own critic then; no teacher needed).
-            GAIT_ROA_FT_STD (optional): a fixed exploration std, e.g. the deployment's action
-            noise -- PPO otherwise tunes the mean for the teacher's 0.2-0.9 noise, and the
-            deterministic policy under small noise slides twice as much as without.
-
+  teacher   observations include what only the simulator knows (base linear velocity, no
+            history), with the command delay and randomised physics of sim2real.py.
+            Trained with PPO and mirror symmetry (GaitRunner).
+  distill   the student -- the robot's real sensors with HISTORY steps (0.34 s) of the
+            gyro, gravity, joints and actions -- acts, and learns the teacher's action in
+            every state it visits (rsl_rl Distillation: DAgger with behaviour cloning). The
+            teacher reads its own observation group ("teacher"). The student's exploration
+            noise is copied from the teacher and frozen. GAIT_ROA_TEACHER: the teacher's
+            checkpoint.
+  finetune  PPO with mirror symmetry on the student, starting from the student's weights and
+            the teacher's critic (GAIT_ROA_TEACHER, GAIT_ROA_STUDENT: the distilled
+            checkpoint). GAIT_ROA_STUDENT may also be a fine-tuned checkpoint, to continue
+            fine-tuning with its own critic. GAIT_ROA_FT_STD (optional): a fixed
+            exploration std instead of the learned one.
   student   the student's env with a plain runner: to play, drive or evaluate a distilled or
             fine-tuned checkpoint (GAIT_ROA_STAGE=student uv run gait-teleop ...).
-  `uv run gait-roa --reference ...` runs teacher, distill and finetune in a row (cli.py).
 
-The student exploring with the teacher's action noise (its std is copied, and behaviour
-cloning does not train it) sees the states the teacher saw in training, including the
-recoveries.
+Distilled checkpoints are also saved in the ordinary policy format, so play / teleop / eval
+load them. `uv run gait-roa --reference ...` runs teacher, distill and finetune in a row
+(cli.py).
 """
 
 from __future__ import annotations
@@ -62,7 +55,7 @@ def stage() -> str:
 
 
 def apply(cfg: ManagerBasedRlEnvCfg, s: str) -> None:
-    """The env for stage `s` (in place, instead of plain step 11)."""
+    """Change the env config for stage `s`, in place (instead of sim2real.apply)."""
     if s == "teacher":
         sim2real.apply(cfg, skip=("obs",))
         return

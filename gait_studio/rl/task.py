@@ -1,78 +1,21 @@
-"""The style locomotion task: mjlab's G1 flat velocity task, driven by an export.
+"""The style locomotion task: mjlab's G1 flat velocity task, driven by a Gait Studio export.
 
-Step 1 (baseline): forward speed commands in [0, v0] from the export (`.npz`), turning
-(yaw rate), and standing still (exact 0 commands). mjlab's gait-shaping rewards (default
-pose, air time, foot clearance / swing height) are left out: the exported style replaces
-them in a later step, which only adds terms.
+`env_cfg(reference)` builds the environment from the export (`.npz`):
+- commands: forward speed in [0, v0] and yaw rate in [-TURN_RATE, TURN_RATE] ("twist",
+  velocity_command.py), with shares of standing-still, straight-walking and turn-in-place
+  commands; and the "gait" reference (gait_command.py), whose phase the policy observes.
+- rewards: mjlab's gait-shaping terms (default pose, air time, foot clearance / swing
+  height) and its speed curriculum are removed; the style rewards (STYLE_REWARDS,
+  style_rewards.py), the trust rewards (TRUST_REWARDS, trust_rewards.py), turn tracking
+  against the reference's own hip twist, and the short-step penalty (rhythm.py) are added.
+- sim-to-real: the sim2real.py changes (observations, command delay, randomised physics),
+  or, when GAIT_ROA_STAGE is set, that teacher-student stage's (roa.py).
+  GAIT_SIM2REAL=0 leaves them out; GAIT_SIM2REAL_SKIP=obs,delay,physics skips parts.
+- metrics: step-rhythm rates per command group (rhythm.py), logged only.
 
-Step 2: the reference ("gait" command: phase clock, target pose, ghost), phase observed.
-Step 3: style rewards (style_rewards.py) and a share of turn-in-place commands.
-Step 6: trust rewards (trust_rewards.py): no slip, no drift / veering, still when standing,
-stepped turns. Weighted to win over style where they conflict.
-Step 8: step 6's rewards (the user's preferred gait) with its slip fixed at the cause -- foot
-contacts count fully from 0.05 m/s (not 0.3: lifting on time was nearly free at slow speed,
-so feet were dragged) and a strict no-slip companion -- and the export's step timing made a
-main term (contacts weight 2.0, counted when standing too; a wide standing-still companion):
-a policy that ignored the clock marched at speed 0 and limped at slow speed. Ground and air
-time count equally in it ("balanced"): counted plainly, a policy stood still at 0.05-0.1 m/s
-(60% for free) and stepped twice as often as the export at 0.15-0.3 m/s. Then (teleop: rhythm uneven at slow speed and turning in place, waist / arms off)
-each touchdown and liftoff is rewarded for landing on the export's moment (style_step_timing:
-the only leg term while turning in place, where the legs need no style -- turn_steps removed;
-the upper body keeps its style there, or PPO's action noise never settles), the
-strict waist, arm and pelvis-tilt companions sit beside the wide terms (strict alone paid 0
-from scratch), and step timing scores once per foot per cycle (unlimited, it was farmed by
-tapping). Plus left/right mirror symmetry
-in PPO (symmetry.py; the runner registered below) and turn tracking against the reference's
-hip twist (trust_rewards.follows_turn). Steps 7 / 7b's extra trust terms (drag penalty,
-lift-on-time, slow-speed tracking, wide twins, stand-planted) cured the slide but made the
-gait hesitant to step, jittery in contact at slow speed and the arms worse -- removed; so
-was a reaped reward set with a tolerance curriculum (steps 8b-8e), worse on trust.
-
-Step 9: a new export whose slower steps are human and balanced (engine.timing_at: a foot
-stays down a little longer, the swing a little slower, more sway for a longer stand on one
-foot; per-speed timing in the export, schema 3) and the feet's spacing scored directly
-(style_foot_spacing), and a strict turn-tracking companion (0.2 rad/s: at 0.5 alone, standing
-when told to turn paid 37 % and turning in place was given up).
-
-Step 10 (from MimicLite's tracking setup, which needs no slip penalty): the strict terms use
-the l1 kernel exp(-|e| / std), steepest at 0, so the last centimetre or degree still costs
-(the gaussian is flat there: ~1 cm of slide a step was nearly free). Strict where the look
-is -- upper body, the step's shape (hip pitch, knee), foot spacing, even steps
-(style_step_symmetry) -- loose where a robot balances: hip roll / yaw, ankles, pelvis tilt.
-
-Step 11 (MimicLite's sim-to-real setup, without its teacher-student ROA; sim2real.py): the
-actor sees only what a G1 measures (no base linear velocity; 0.1 s of history instead),
-joint targets arrive 5-15 ms late, and motors (gains, rotor inertia, friction) and foot
-contacts (friction to 1.6, softness) vary per robot. Rewards unchanged.
-
-Step 12 (rhythm.py): the export is not balanced sideways (its pelvis sways +-3 cm, the feet
-are +-12 cm out; a robot needs about twice the sway), and robots found the balance by
-limping and tapping at slow speed. Balance through the loose joints (the sway is not
-scored), never through extra steps: a short step (less in the air than 0.6 x the export's
-swing) costs (trust_no_short_steps, MimicLite's feet_air_time scaled to the export; limps
-stay step_symmetry's). No-drift counts only sideways motion beyond the export's own sway.
-
-Step 13: balance sideways by foot placement, as people do: the strict foot-spacing term
-scores step length only; the width is held by the wide (0.1 m) term alone, so a step can land
-a few cm wider or narrower instead of a quick extra tap correcting it.
-
-Step 14: tolerances set by the standard rule (BeyondMimic, PBHC): a kernel's slope at a
-typical error e is largest for std = e, so strict twins sit at the median error and wide twins
-at the 90th percentile (measured from a policy under training conditions; scratchpad
-tolerance_measure.py). Strict leg-shape / waist / arm twins tightened to their median; wide
-twin added where the bad cases sat on a flat tail (step symmetry; no-drift's wide twin was
-part of step 7's removed bundle and stays out). Weights kept.
-
-Step 15: arms and waist get three levels -- wide (upper 0.25), middle (0.1 / 0.05, step 10's)
-and strict (0.035 / 0.02): a strict-only twin at the trained error paid ~0 early (the arms
-learned slowly); the middle one steers until they are close. Their total weight is unchanged.
-
-Step 16 (roa.py): MimicLite's teacher -> student -> fine-tune. Ablations showed step 11's
-observations alone (not delay, not randomised physics) broke turning in place; a teacher with
-step 10's observations learns it, and the real-sensor student learns from the teacher. Steps
-13-15's reward changes answered step 11's problems and, in the teacher, pulled the look off
-step 10 (wide legs, toes out, 10 cm sway, bent wrists): the rewards are step 10's again, plus
-step 12's short-step penalty (no balancing by extra steps).
+`rl_cfg(reference)` is mjlab's G1 PPO config with this task's mini-batch count and wandb
+project / tags (the export's name and fingerprint). `register(reference)` registers both
+with mjlab under TASK_ID, with the runner for the current stage (mirror symmetry for PPO).
 
 Device and environment count are not fixed here: training runs on whatever mjlab picks
 (`--gpu-ids`, CPU when no GPU is visible) with `--env.scene.num-envs` environments.

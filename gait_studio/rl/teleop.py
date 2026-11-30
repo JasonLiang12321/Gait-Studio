@@ -1,4 +1,4 @@
-"""Keyboard teleop for the browser viewer (Step 5), and `gait-teleop`.
+"""Keyboard teleop for the browser viewer, and `gait-teleop`.
 
     uv run gait-teleop --reference exports/my_walk.npz [--checkpoint PATH] [--port 8080]
 

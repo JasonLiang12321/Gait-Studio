@@ -1,20 +1,20 @@
-"""Step 11: what a real G1 changes, trained for (MimicLite's sim-to-real setup, without ROA).
+"""Sim-to-real changes to the training env: what the policy sees, command delay, and
+randomised physics. Rewards are untouched.
 
-1. The actor sees only what the robot measures: no base linear velocity (a G1 has no
-   sensor for it), and a short history (HISTORY steps) of the gyro, gravity, joints and its
-   own actions instead -- from how the body has been moving it can infer its velocity, and
-   things it cannot measure at all (a slippery floor, a weak motor). The critic keeps the
-   true values (it is not deployed).
-2. Command latency: each joint target reaches the motor 1-3 physics steps (5-15 ms) late,
-   resampled now and then (about one draw an episode, as MimicLite's per-episode delay).
-3. The physics varies per robot: PD stiffness / damping (legs and waist +-20 %, arms +-10 %),
-   rotor inertia +-25 %, joint friction 0.05-0.25 N m, foot friction 0.3-1.6 (mjlab: 1.2)
-   and the feet's contact softness (solref time constant 0.015-0.03 s, damping ratio
-   0.5-2). MuJoCo averages the foot's and the floor's solref, so a contact gets about half
-   that spread around the floor's (0.02, 1).
+1. Observations: the actor sees only what the robot measures -- no base linear velocity (a G1
+   has no sensor for it), and instead a history (HISTORY steps) of the gyro, gravity, joints
+   and its own actions, from which it can infer its velocity and things it cannot measure
+   (a slippery floor, a weak motor). The critic keeps the true values (it is not deployed).
+2. Command delay: each joint target reaches the motor 1-3 physics steps (5-15 ms) late,
+   redrawn about once an episode.
+3. Physics, drawn per robot at startup: PD stiffness / damping (legs and waist +-20 %, arms
+   +-10 %), rotor inertia +-25 %, joint friction 0.05-0.25 N m, foot friction 0.3-1.6 and
+   the feet's contact softness (solref time constant 0.015-0.03 s, damping ratio 0.5-2;
+   MuJoCo averages the foot's and the floor's solref, so a contact gets about half that
+   spread around the floor's (0.02, 1)).
 
-MimicLite also smooths each target (lerp by alpha 0.8-1.0 every 5 ms physics step); at
-200 Hz that lags less than 2 ms, so it is left out.
+`apply` adds all three to an env config; `skip` leaves any of "obs", "delay", "physics" out.
+Target smoothing (as in MimicLite) is left out: at 200 Hz it would lag less than 2 ms.
 """
 
 from __future__ import annotations

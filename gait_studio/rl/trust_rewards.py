@@ -1,27 +1,17 @@
-"""Trust rewards (step 6): the robot does exactly what it is told, and nothing else.
+"""Trust rewards: the robot does exactly what it is told, and nothing else.
 
 Not falling is not enough: a policy that slips, drifts sideways, veers or fidgets when told
 to stand is not one to trust. These terms reward reliability directly, and are weighted to
-win over the style terms where the two conflict (trust first, then style).
+win over the style terms where the two conflict.
 
-Each is an exponential kernel in [0, 1]:
+Each is a kernel in [0, 1]:
 
   standing_still   speed 0 and no turn: every joint still              (always 1 otherwise)
-  no_slip          feet on the ground don't slide                       (always on)
+  no_slip          feet on the ground don't slide (gaussian or l1)      (always on)
   holds_line       averaged over ~1 s, no sideways drift / no veering   (always on)
   follows_turn     yaw rate vs the commanded turn plus the reference's own hip twist
-
-Step 8: turn_steps (turning in place: share of time each foot matched the slow walk's
-timing, 0.5) is gone -- style_rewards.step_timing covers turning in place at full weight.
-follows_turn replaces mjlab's turn tracking (task.py). mjlab's counted every roll /
-pitch rate and the authored twist (up to ±0.45 rad/s) as error, burying the small steady
-yaw a policy must notice to walk straight: with it, mirrored policies each curved one way or
-the other at 6-11 °/s; with follows_turn they walked straight (~2 °/s, no bias).
-
-(Steps 7 / 7b added a drag penalty, lift-on-time, slow-speed tracking, wide twins and a
-stand-on-both-feet penalty. They cured step 6's sliding but made the gait hesitant to step,
-jittery in contact at slow speed and the arms worse; step 8 goes back to step 6 and fixes
-its slip at the cause instead -- see task.py.)
+                   (used for turn tracking instead of mjlab's, which also counts roll /
+                   pitch rates and the authored twist as error)
 
 `holds_line` averages because a style may sway the pelvis from side to side within a
 stride; the drift that matters is what is left after averaging over strides (two 1 s

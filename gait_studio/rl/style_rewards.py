@@ -1,24 +1,28 @@
 """Style rewards: how closely each robot matches its reference target (the "gait" command).
 
-Every term is an exponential kernel exp(-error / std²) in [0, 1]. They compare things that
-don't depend on where the robot is or which way it faces: joint angles, key-body positions
-relative to the pelvis in the robot's direction of travel, pelvis height and tilt, and foot contacts.
+Each term is a kernel in [0, 1] -- gaussian exp(-e² / std²) or l1 exp(-|e| / std), the l1
+one steepest at zero error -- on things that don't depend on where the robot is or which
+way it faces:
 
-Turning (decided with the user):
-- walking while turning keeps the full style; only the hip-yaw joints, which must rotate
-  to steer, are left out of the joint reward in proportion to the turn rate;
-- turning in place (slow and turning, the command's `turn_in_place` weight t) relaxes
-  the *legs* (joints, leg bodies, contacts) by (1 - t): they only need to step evenly
-  (`step_timing`, which stays on). The upper body keeps its style there -- not for looks:
-  with no style at all while turning in place, nothing in those robots' rewards objected to
-  jerky motion, and PPO's action noise (one value for every robot) stayed at 0.77 instead
-  of falling to ~0.58, stalling every term (step 8, tested one change at a time).
+  joint_pos, joint_vel      joint angles / speeds vs the reference, by group (legs, the
+                            step's shape, the balancing joints, waist, arms, upper body;
+                            mean or worst joint)
+  body_pos                  key-body positions relative to the pelvis, in the robot's
+                            direction of travel
+  pelvis_height / _tilt     pelvis height and tilt; pelvis_sway: its sideways velocity
+  foot_contact              feet whose ground contact matches the reference
+  step_timing               each touchdown / liftoff by how close it lands to the export's
+                            moment for it (once per foot per cycle)
+  step_symmetry             even left/right steps (each touchdown half a cycle after the
+                            other foot's)
+  foot_spacing              where each foot lands relative to the other, vs the export
 
-Step 8: `step_timing` rewards each touchdown / liftoff by how close it lands to the
-export's moment for it. The share-of-time contact term barely saw rhythm: a visible limp
-(one foot 120 ms late) cost it 7 %, so the policy limped at 0.1-0.3 m/s. The upper body is
-split into waist and arms with their own (tighter) tolerances: averaged over all 17 joints
-at 0.25 rad, the waist twisting twice as far the wrong way cost 1.7 %.
+Turning: walking while turning keeps the full style, except the hip-yaw joints (which must
+rotate to steer) are left out of the joint reward in proportion to the turn rate. Turning
+in place (the command's `turn_in_place` weight t) relaxes the legs (joints, leg bodies,
+contacts) by (1 - t) -- they only need to step evenly (step_timing stays on) -- while the
+upper body keeps its style; with no style at all there, nothing objects to jerky motion and
+PPO's shared action noise does not settle.
 """
 
 from __future__ import annotations

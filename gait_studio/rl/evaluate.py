@@ -14,14 +14,14 @@ after a warm-up reports per command:
   contacts %        feet whose ground contact matches the reference (walking only)
   feet cm           standing only: how far the feet moved (should be ~0)
 
-and, for trust (step 6: a policy that slips or drifts is not reliable even if it never falls):
+reliability, averaged over time:
 
   slip cm/s         how fast feet on the ground slide (sole sites), mean
   drift cm/s        sideways speed averaged over the run, per robot (sway cancels out)
   veer °/s          turning that wasn't asked for, per robot (walk / stand only)
   still °/s         standing only: mean joint speed (should be ~0: no fidgeting)
 
-and per step (step 7: what the eye sees -- a time average hides a foot dragged at liftoff):
+and per step (a time average hides a foot dragged at liftoff):
 
   slide cm/step     how far a foot slides on the floor per step of its own, mean
   >2cm %            share of steps that slide more than 2 cm

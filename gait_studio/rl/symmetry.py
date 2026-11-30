@@ -17,9 +17,8 @@ Mirroring, per observation term (pelvis frame: x forward, y left, z up):
   gait_phase (sin, cos 2πφ)         φ -> φ + 0.5 (the other foot leads): both negate
   foot_* (critic)                   left <-> right; forces: y -> -y as well
 
-A term with history (step 11) is that many copies of its layout, each mirrored alike.
-An observation term not listed here is an error: adding an observation means deciding
-how it mirrors.
+A term with history is that many copies of its layout, each mirrored alike. An observation
+term not listed here is an error: adding an observation means deciding how it mirrors.
 
 `GaitRunner` is mjlab's runner with this switched on (mjlab's PPO config has no field for
 it); the task registers it, so `gait-train` uses it. Playing / evaluating a policy needs

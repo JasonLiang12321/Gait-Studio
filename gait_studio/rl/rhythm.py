@@ -1,19 +1,17 @@
-"""Step 12: balance through the loose joints, never through extra steps.
+"""Step rhythm: a penalty for short steps, and training metrics for taps and limps.
 
-The export is not balanced sideways (zmp_check: its pelvis sways +-3 cm while the feet are
-+-12 cm out, so the point the feet must push from never reaches the standing foot); a robot
-needs about twice the sway. The user's call (2026-11-27): let it find that sway through the
-loose hip roll / ankles, but not by putting a foot down early or tapping.
+- `no_short_steps` (reward term, a bounded penalty): at each touchdown, how much shorter than
+  SHORT x the export's swing that foot's time in the air was (0..1). Discourages balancing
+  by putting a foot down early or tapping; uneven left/right timing (limps) is scored by
+  style_rewards.step_symmetry instead.
+- `rhythm_metric` (logged metric, not a reward): per command group (slow, walk, turn in
+  place), running rates of taps (a foot landing again < TAP cycle after its last
+  touchdown), limps (a touchdown more than LIMP cycle off half a cycle after the other
+  foot's) and the mean left/right timing asymmetry.
 
-- `no_short_steps` (reward, a bounded penalty): at each touchdown, how much shorter than
-  SHORT x the export's swing that foot's time in the air was (0..1). MimicLite's
-  `feet_air_time` (weight 4, touchdowns after < 0.8 s cost), scaled to this export's swing.
-  Limps (a foot landing early after the other) are step_symmetry's. (A tap / limp
-  termination from iteration 5000 was tried and removed: the user did not want it.)
-
-It counts in cycles of the clock (as step_symmetry), only while the clock runs, only after
-two touchdowns since the clock (re)started, and not for PUSH_GRACE s after a push (a
-recovery step is a good thing).
+Steps are counted in cycles of the gait clock, only while the clock runs, only after two
+touchdowns since it (re)started, and not for PUSH_GRACE s after a push (a recovery step is
+allowed). Contacts shorter than BOUNCE s are treated as chatter, not steps.
 """
 
 from __future__ import annotations
