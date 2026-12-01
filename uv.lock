@@ -433,20 +433,24 @@ name = "gait-robot"
 version = "0.1.0"
 source = { editable = "robot" }
 dependencies = [
+    { name = "mujoco" },
     { name = "numpy" },
     { name = "onnxruntime" },
     { name = "pyyaml" },
     { name = "pyzmq" },
+    { name = "viser" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "mujoco", specifier = "==3.11.0" },
     { name = "mujoco", marker = "extra == 'sim'", specifier = "==3.11.0" },
     { name = "numpy" },
     { name = "onnxruntime" },
     { name = "pyyaml" },
     { name = "pyzmq", specifier = ">=27.3.0" },
     { name = "unitree-sdk2py", marker = "extra == 'g1'", git = "https://github.com/EGalahad/unitree_sdk2_python.git?rev=df04a6b1924f913a45186d77ebf89d7d2a8102af" },
+    { name = "viser", specifier = ">=1.1.1" },
 ]
 provides-extras = ["sim", "g1"]
 

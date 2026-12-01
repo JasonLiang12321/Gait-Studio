@@ -104,7 +104,12 @@ uv run gait-robot-sim deploy/exaggerated_walk                    # T1, repo root
 cd robot && uv run gait-robot ../deploy/exaggerated_walk --robot sim   # T2: the controller, keyboard here
 ```
 
-The viewer's **Elastic Band** folder is the gantry. **Reset** hangs the robot again.
+The sim's viewer (8090) has the **Elastic Band** folder, which is the gantry, and **Reset**,
+which hangs the robot again. `gait-robot` opens its own viewer on 8091 (see 4e).
+
+Only one sim and controller pair can use the default link ports (5690–5692). To run a second
+pair beside it, put the same `GAIT_LINK_PORT=<base>` in front of both commands, for example
+`GAIT_LINK_PORT=5790`, and add `--port` to the sim and `--viewer-port` to `gait-robot`.
 
 ### 4d. The real G1
 
@@ -140,7 +145,7 @@ At startup it releases Unitree's own motion controller, then the motors sit in *
 
 | Keyboard (this terminal) | Remote (`--remote`) | Does |
 |---|---|---|
-| `i` | A | **init**: move to the default pose over 10 s |
+| `i` | A | **init**: move to the default pose over 10 s. Pressing it again restarts the blend from the current pose. |
 | `m` | R1 | **policy**: ramp from the held command to the policy's over 2 s (speed held at 0), then walk |
 | `o` | R2 (beats any other button) | **damp**: no stiffness, the robot sags. This is the stop. |
 | `w` / ↑, `s` / ↓ | left stick forward | speed ± 0.05 m/s per press, 0 to 0.853 m/s |
@@ -151,18 +156,57 @@ At startup it releases Unitree's own motion controller, then the motors sit in *
 **Session order:**
 1. `i` while hanging.
 2. Lower until the feet carry the weight.
-3. `m`, and wait for "Ramp done".
-4. Release the band.
-5. `w` to walk.
+3. Check the viewer: the drawn robot matches the real one, the gravity arrow points straight
+   down, and the checks are green.
+4. `m`, and wait for "Ramp done".
+5. Release the band.
+6. `w` to walk.
 
-Speed and turn changes print as they happen, and a status line (mode, speed, turn, late
-steps, stale steps) prints every 5 s. If the robot's state is older than 50 ms, it drops to
-damp by itself. `--record` saves every step: time, mode, measured joints, IMU, command,
-action.
+**Stopping:**
+- `i` and `o` act on the next step, whatever the policy is doing.
+- On the gantry, `i` holds the robot in the default pose. Free on the floor, `i` doesn't
+  balance, so the robot falls over (in the sim it went down within 1.5 s).
+- `o` lets it sag. If something goes wrong once it's off the gantry, `o` is the stop.
+- A watchdog thread sends damping if the control loop itself stalls for more than 0.1 s.
+
+**Automatic guard** (in `runtime.Controller`, so the sim and the real robot both have it):
+- **Joint speed only:** during policy, if any joint moves faster than 12 rad/s in 2 of the
+  last 10 steps (0.2 s), it switches to damp and logs `GUARD -> damp: joint speed …` with the
+  joint's name.
+- **Calibrated in the sim:**
+  - normal walking and stopping peaks at 7.9 rad/s;
+  - lifted or dropped mid-policy, it tripped at +0.46 s and +0.54 s, as the flailing started
+    (before the guard: up to 23 rad/s until stopped by hand).
+- **`m` refused:** `policy refused: tilted …` when the robot is tilted over 30° (fallen).
+- **On the real robot:** the threshold comes from the sim. Check it on the gantry with
+  `--record`: real encoder speeds must stay well under 12 rad/s in normal walking.
+
+### 4e. The policy-check viewer: http://localhost:8091 (`--no-viewer` to skip)
+
+**On the real robot** `gait-robot` runs on the Jetson over SSH, and the viewer is served
+from there to every network interface. At startup it prints one `viewer: http://<ip>:8091`
+line per network address of the Jetson. From the laptop, either:
+- open the one on the network your laptop shares with the robot, or
+- tunnel it and open `http://localhost:8091`:
+  `ssh -L 8091:localhost:8091 <user>@<jetson-ip>`
+
+  The tunnel also works when only SSH gets through.
+
+| Shows | What it tells you |
+|---|---|
+| **Solid robot** | Drawn only from the encoders and the IMU orientation, which is exactly what the policy receives. If it doesn't look like the real robot (an arm the wrong way, a tilt the robot doesn't have), the policy is being fed wrong data. The robot doesn't know where it is, so it's drawn over the origin with the lowest foot on the floor, even while hanging. |
+| **Orange arrow** | Gravity as the policy observes it (its `projected_gravity` input), drawn 0.3 m in front of the pelvis and moving with it. It should point **straight down**. If it tilts, the policy's gravity input and the IMU orientation disagree: a frame, sign or history-order bug. |
+| **Blue ghost** (off by default; tick "Show the policy's target") | The pose the policy commands. The gap to the robot is mostly torque: `kp·(target − measured)`, so standing knees and ankles sit 15–40° off. In damp and init the policy runs on the live measurements but **nothing it outputs is sent** (the preview), so you see what it would do before `m`. In policy mode, it's the actual target. |
+| **Checks** (green / orange / red) | tilt and gravity vector, gyro, joints within limits, the policy's largest action (training: 99 % under 2.1), its target against the measured pose, late and stale steps |
+| **Buttons** (top of the panel, fixed in place) | Init, Policy, Damp, speed and turn; same as the keys. A damp from any source wins. |
+| **Joints: action · speed** (folder) | every joint's raw action (bar: \|action\| out of 8) and measured speed (rad/s) |
+
+In a healthy walk the checks are mostly green. In the sim, re-hanging a robot that was in
+policy mode turned gyro, action and target-vs-measured red (5.9 rad/s, 7.1, 83°).
 
 ## 5. Where deployment is wired
 
-### One control step, 50 Hz ([runtime.py:329](robot/gait_robot/runtime.py#L329) `run`)
+### One control step, 50 Hz ([runtime.py:399](robot/gait_robot/runtime.py#L399) `run`)
 
 ```
 backend.read() ─► RobotState(joint_pos, joint_vel, quat, gyro)        stale (>50 ms) → damp
@@ -215,8 +259,9 @@ torque, so `tau` is 0.
 |---|---|
 | [gait_studio/rl/export.py](gait_studio/rl/export.py) | `gait-export`: ONNX, yaml, mjb, trace |
 | [gait_studio/rl/sim2sim.py](gait_studio/rl/sim2sim.py) | `gait-sim2sim`: deploy sim vs training sim |
-| [robot/gait_robot/runtime.py](robot/gait_robot/runtime.py) | observation terms, `DeployPolicy`, `Controller` (modes, ramp), the 50 Hz `run` loop |
+| [robot/gait_robot/runtime.py](robot/gait_robot/runtime.py) | observation terms, `DeployPolicy`, `Controller` (modes, ramp, preview), the 50 Hz `run` loop, the watchdog |
 | [robot/gait_robot/robot.py](robot/gait_robot/robot.py) | `gait-robot`: CLI, keyboard, remote, status display, recording |
+| [robot/gait_robot/viewer.py](robot/gait_robot/viewer.py) | the policy-check viewer: measured robot, policy ghost, checks, buttons |
 | [robot/gait_robot/g1.py](robot/gait_robot/g1.py) | real G1 backend (unitree_sdk2py, following ~/sim2real's tested path) |
 | [robot/gait_robot/sim.py](robot/gait_robot/sim.py) | `gait-robot-sim`: MuJoCo stand-in, PD, elastic-band gantry, viewer |
 | [robot/gait_robot/link.py](robot/gait_robot/link.py) | ZMQ link between the sim and the controller |
