@@ -110,7 +110,7 @@ def test_viewer_checks_flag_bad_inputs():
             "quat": np.array([0.9239, 0.3827, 0, 0]), "gyro": np.zeros(3),
             "policy_q": np.array([0.0, 3.5]), "action": np.array([0.1, 5.0]),
             "mode": "damp", "ramp": 0, "twist": np.zeros(3), "late": 0, "stale": 0,
-            "refuse": None, "tripped": None}
+            "refuse": None, "tripped": None, "perf": {"policy": (0.3, 0.9), "total": (1.0, 25.0)}}
     v = type("V", (), {"pol": pol, "checks": Viewer.checks})()
     rows = {name: (lv, val) for lv, name, val in Viewer.checks(v, snap)}
     assert rows["tilt (IMU)"][0] == 2  # 45° tilted
@@ -121,6 +121,8 @@ def test_viewer_checks_flag_bad_inputs():
     calm = {**snap, "policy_q": None, "tripped": "x", "joint_pos": np.zeros(2)}
     assert [r[1] for r in Viewer.checks(v, calm)] == list(rows)
     assert "<table" in Viewer.report(v, snap) and Viewer.joints(v, snap).count("<tr") == 3
+    t = Viewer.timing(v, snap)
+    assert t.count("<tr") == 1 + 8 and "0.30" in t and "#d32f2f" in t  # total over the step
 
 
 def test_watchdog_constant_is_a_few_steps():
@@ -200,3 +202,12 @@ def test_guard_trips_on_joint_speed(monkeypatch):
     assert ctl.mode == "policy"  # one fast step: not yet
     ctl.step(fast, Input())
     assert ctl.mode == "damp" and "joint speed" in ctl.tripped
+
+
+def test_timing_breakdown_after_a_window(monkeypatch):
+    monkeypatch.setattr(runtime, "PERF_WINDOW", 5)
+    ctl, _, _ = _drive(Pol(), {0: "policy"}, 6)
+    rep = ctl.perf.report
+    assert set(rep) >= {"read state", "inputs", "observe", "policy", "control", "send",
+                        "total", "period"}
+    assert all(0 <= mean <= mx for mean, mx in rep.values())

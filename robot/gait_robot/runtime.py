@@ -277,6 +277,57 @@ class DeployPolicy:
 
 # -- modes and the loop --------------------------------------------------------------------------
 
+PERF_WINDOW = 100  # steps per timing report (2 s), as ~/sim2real's base_policy
+PERF_KEYS = ("read state", "inputs", "observe", "policy", "control", "send", "total", "period")
+
+
+class Perf:
+    """The control loop's timing breakdown, as ~/sim2real's base_policy perf_dict: each part's
+    mean and max (ms) over the last PERF_WINDOW steps, in `report`. "control" is the
+    controller's step without the observation and the policy (reported apart), "total" the
+    whole step without the wait, "period" the time from one step's start to the next."""
+
+    def __init__(self):
+        self.report: dict[str, tuple[float, float]] = {}
+        self.steps = 0
+        self._sums: dict[str, list[float]] = {}
+        self._step: dict[str, float] = {}
+        self._t0 = self._prev_t0 = None
+
+    def time(self, key: str):
+        perf = self
+
+        class _Timer:
+            def __enter__(self):
+                self.t = time.perf_counter()
+
+            def __exit__(self, *exc):
+                perf._step[key] = perf._step.get(key, 0.0) + time.perf_counter() - self.t
+
+        return _Timer()
+
+    def start_step(self) -> None:
+        self._t0 = time.perf_counter()
+        if self._prev_t0 is not None:
+            self._step["period"] = self._t0 - self._prev_t0
+        self._prev_t0 = self._t0
+
+    def end_step(self) -> None:
+        st = self._step
+        st["total"] = time.perf_counter() - self._t0
+        st["control"] = st.get("control", 0.0) - st.get("observe", 0.0) - st.get("policy", 0.0)
+        for k, v in st.items():
+            acc = self._sums.setdefault(k, [0.0, 0.0, 0])
+            acc[0] += v
+            acc[1] = max(acc[1], v)
+            acc[2] += 1
+        self._step = {}
+        self.steps += 1
+        if self.steps % PERF_WINDOW == 0:
+            self.report = {k: (1e3 * a[0] / a[2], 1e3 * a[1]) for k, a in self._sums.items()}
+            self._sums = {}
+
+
 class Controller:
     """damp / init / policy around a DeployPolicy. Starts in "damp". Entering "policy"
     ramps first (self.ramp counts RAMP_STEPS down to 0).
@@ -303,6 +354,7 @@ class Controller:
         self._hist: list[bool] = []  # joint speed over GUARD_SPEED, the last steps
         self.tripped: str | None = None  # the guard's last reason (for the log / viewer)
         self.trip_new = False  # tripped on the last step
+        self.perf = Perf()  # the loop's timing breakdown (as ~/sim2real's perf_dict)
 
     def set_mode(self, mode: str, s: RobotState) -> None:
         if mode not in ("damp", "init", "policy"):
@@ -356,8 +408,10 @@ class Controller:
             if self._preview_fresh:
                 p.reset(s)
                 self._preview_fresh = False
-            self.obs = p.observe(s, Input())
-            self.action = p.act(self.obs)
+            with self.perf.time("observe"):
+                self.obs = p.observe(s, Input())
+            with self.perf.time("policy"):
+                self.action = p.act(self.obs)
             self.policy_q = p.target(self.action)
         except Exception as e:  # noqa: BLE001 -- the robot's own mode must go on
             self.preview = False
@@ -368,8 +422,10 @@ class Controller:
         p = self.policy
         if self.mode == "policy":
             ramping = self.ramp > 0
-            self.obs = p.observe(s, Input() if ramping else inp)  # speed 0 while ramping
-            self.action = p.act(self.obs)
+            with self.perf.time("observe"):
+                self.obs = p.observe(s, Input() if ramping else inp)  # speed 0 while ramping
+            with self.perf.time("policy"):
+                self.action = p.act(self.obs)
             self.policy_q = q = p.target(self.action)
             kp, kd = p.kp, p.kd
             if ramping:
@@ -454,11 +510,14 @@ def run(backend: Backend, ctl: Controller, events, until: float, on_step=None,
     wd = _Watchdog(backend, ctl, watchdog, log) if watchdog else None
     send = wd.send if wd else backend.send
     try:
+        perf = ctl.perf
         while k * dt < until:
             t = k * dt
             if wd:
                 wd.beat()
-            fresh = backend.read()
+            perf.start_step()
+            with perf.time("read state"):
+                fresh = backend.read()
             if fresh is None and s is not None:
                 ctl.stale += 1
                 if ctl.mode != "damp":
@@ -466,7 +525,8 @@ def run(backend: Backend, ctl: Controller, events, until: float, on_step=None,
                     ctl.set_mode("damp", s)
             if fresh is not None:
                 s = fresh
-                mode, inp, *src = events(t)
+                with perf.time("inputs"):
+                    mode, inp, *src = events(t)
                 if mode is not None and (mode != ctl.mode or mode == "init"):
                     why = ctl.refuse_policy(s) if mode == "policy" else None
                     if why:
@@ -476,7 +536,8 @@ def run(backend: Backend, ctl: Controller, events, until: float, on_step=None,
                         log(f"t={t:.2f}s: " + MODE_MESSAGES[mode].format(src=src[0] if src else "?"))
             if s is not None:
                 ramping = ctl.ramp > 0
-                q, kp, kd = ctl.step(s, inp if fresh is not None else Input())
+                with perf.time("control"):  # observe and policy are reported apart
+                    q, kp, kd = ctl.step(s, inp if fresh is not None else Input())
                 if wd and wd.tripped:  # stalled meanwhile: damp, not the stale step's command
                     wd.tripped = False
                     ctl.set_mode("damp", s)
@@ -485,7 +546,9 @@ def run(backend: Backend, ctl: Controller, events, until: float, on_step=None,
                     log(f"t={t:.2f}s: GUARD -> damp: {ctl.tripped}")
                 elif ramping and ctl.ramp == 0 and ctl.mode == "policy":
                     log(f"t={t:.2f}s: {RAMP_DONE}")
-                send(q, kp, kd)
+                with perf.time("send"):
+                    send(q, kp, kd)
+                perf.end_step()
                 if on_step is not None:
                     on_step(t, s, ctl)
             k += 1

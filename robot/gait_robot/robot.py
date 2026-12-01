@@ -211,7 +211,7 @@ def main() -> None:
     ctl = Controller(pol, preview=not a.no_viewer)
     if a.robot == "g1":
         from gait_robot.g1 import G1Backend
-        backend = G1Backend(pol.joint_names, a.interface, a.domain_id)
+        backend = G1Backend(pol.joint_names, a.interface, a.domain_id, remote=a.remote)
     else:
         if a.remote:
             ap.error("--remote needs the real G1 (--robot g1)")

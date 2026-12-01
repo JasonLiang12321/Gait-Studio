@@ -1,4 +1,5 @@
-"""The G1 backend and the remote mapping against a fake unitree_sdk2py."""
+"""The G1 backend (MimicLite's inline path) and the remote mapping, against a fake
+unitree_interface."""
 
 from types import SimpleNamespace
 from typing import ClassVar
@@ -11,59 +12,48 @@ from gait_robot.robot import Remote
 from gait_robot.runtime import Controller, Input, RobotState, run
 
 
-class FakeSDK:
-    def __init__(self, mode_machine=5, modes=("ai_sport",)):
-        self.modes = list(modes)
-        self.released = 0
-        self.subs, self.written = {}, []
-        self.mode_machine = mode_machine
-        sdk = self
+class FakeRobot:
+    def __init__(self, mode_machine=5):
+        self.mode_machine, self.tick, self.q = mode_machine, 0, 0.1
+        self.written, self.closed, self.control_mode = [], False, None
 
-        class MSC:
-            def SetTimeout(self, t): pass
-            def Init(self): pass
-            def CheckMode(self): return 0, {"name": sdk.modes[0] if sdk.modes else ""}
-            def ReleaseMode(self):
-                sdk.modes.pop(0)
-                sdk.released += 1
-                return 0, None
+    def set_control_mode(self, m):
+        self.control_mode = m
 
-        class Pub:
-            def __init__(self, topic, typ): pass
-            def Init(self): pass
-            def Write(self, msg): sdk.written.append(
-                [(m.q, m.kp, m.kd) for m in msg.motor_cmd[:29]] + [msg.crc, msg.mode_machine])
+    def read_low_state(self):
+        return SimpleNamespace(
+            mode_machine=self.mode_machine, tick=self.tick,
+            motor=SimpleNamespace(q=[self.q + i for i in range(35)], dq=[-i for i in range(35)]),
+            imu=SimpleNamespace(quat=[1, 0, 0, 0], omega=[0.1, 0.2, 0.3]))
 
-        class Sub:
-            def __init__(self, topic, typ): self.topic = topic
-            def Init(self, handler, n):
-                sdk.subs[self.topic] = handler
-                if self.topic == "rt/lowstate":
-                    handler(sdk.state())
+    def create_zero_command(self):
+        return SimpleNamespace(q_target=None, dq_target=None, tau_ff=None, kp=None, kd=None)
 
-        self.d = {"MotionSwitcherClient": MSC, "ChannelFactoryInitialize": lambda d, i: None,
-                  "ChannelPublisher": Pub, "ChannelSubscriber": Sub,
-                  "LowCmd_default": lambda: SimpleNamespace(
-                      mode_pr=None, mode_machine=None, crc=0,
-                      motor_cmd=[SimpleNamespace() for _ in range(35)]),
-                  "LowCmd_": object, "LowState_": object, "WirelessController_": object,
-                  "CRC": lambda: SimpleNamespace(Crc=lambda msg: 1234)}
+    def write_low_command(self, c):
+        self.written.append(c)
 
-    def state(self, q=0.1):
-        motors = [SimpleNamespace(q=q + i, dq=-i) for i in range(35)]
-        return SimpleNamespace(mode_machine=self.mode_machine, motor_state=motors,
-                               imu_state=SimpleNamespace(quaternion=[1, 0, 0, 0],
-                                                         gyroscope=[0.1, 0.2, 0.3]))
+    def close(self):
+        self.closed = True
 
 
-def _backend(**kw):
-    sdk = FakeSDK(**kw)
-    return G1Backend(G1_JOINTS, sdk=sdk.d, log=lambda *_: None), sdk
+def _backend(remote_msgs=None, **kw):
+    robot = FakeRobot(**kw)
+    calls = []
+    iface = SimpleNamespace(
+        create_robot=lambda i, r, m: calls.append(("create", i, r, m)) or robot,
+        RobotType=SimpleNamespace(G1="G1"), MessageType=SimpleNamespace(HG="HG"),
+        ControlMode=SimpleNamespace(PR="PR"))
+    msgs = iter(remote_msgs or [])
+    b = G1Backend(G1_JOINTS, "enP8p1s0", iface=iface, remote=remote_msgs is not None,
+                  debug_mode=lambda d, i: calls.append(("debug", d, i)),
+                  remote_reader=lambda d, i: lambda: next(msgs, None), log=lambda *_: None)
+    return b, robot, calls
 
 
-def test_startup_releases_unitree_control_and_reads_state():
-    b, sdk = _backend(modes=("ai_sport", "normal"))
-    assert sdk.released == 2  # until no motion mode is active (release delay skipped below)
+def test_startup_debug_mode_first_then_inline_pr_mode():
+    b, robot, calls = _backend()
+    assert calls == [("debug", 0, "enP8p1s0"), ("create", "enP8p1s0", "G1", "HG")]
+    assert robot.control_mode == "PR"
     s = b.read()
     assert s.joint_pos[3] == pytest.approx(3.1) and s.joint_vel[3] == -3
     assert s.gyro.tolist() == [0.1, 0.2, 0.3] and s.quat.tolist() == [1, 0, 0, 0]
@@ -76,30 +66,38 @@ def test_wrong_hardware_mode_refused():
 
 def test_joint_order_must_be_the_motor_order():
     with pytest.raises(ValueError):
-        G1Backend(G1_JOINTS[::-1], sdk=FakeSDK().d)
+        G1Backend(G1_JOINTS[::-1], debug_mode=lambda d, i: None)
 
 
-def test_send_fills_joints_and_crc():
-    b, sdk = _backend()
+def test_send_fills_the_command():
+    b, robot, _ = _backend()
     q, kp, kd = np.arange(29) * 0.1, np.full(29, 40.0), np.full(29, 2.0)
     b.send(q, kp, kd)
-    out = sdk.written[-1]
-    assert out[5] == pytest.approx((0.5, 40.0, 2.0))
-    assert out[29] == 1234 and out[30] == 5  # crc, mode_machine as the robot reported
+    c = robot.written[-1]
+    assert c.q_target[5] == pytest.approx(0.5) and c.kp[5] == 40.0 and c.kd[5] == 2.0
+    assert not c.dq_target.any() and not c.tau_ff.any()
 
 
-def test_stale_state_reads_none(monkeypatch):
-    b, _ = _backend()
-    t = [b._state_t + 1.0]
+def test_stale_when_the_robot_tick_stops(monkeypatch):
+    b, robot, _ = _backend()
+    t = [100.0]
     monkeypatch.setattr(g1mod.time, "monotonic", lambda: t[0])
+    robot.tick = 1
+    assert b.read() is not None
+    t[0] += 1.0  # the tick has not moved for 1 s
     assert b.read() is None
+    robot.tick = 2
+    assert b.read() is not None
 
 
-def test_close_leaves_motors_at_zero():
-    b, sdk = _backend()
+def test_close_leaves_motors_at_zero(monkeypatch):
+    monkeypatch.setattr(g1mod.time, "sleep", lambda s: None)
+    b, robot, _ = _backend()
     b.send(np.zeros(29), np.full(29, 40.0), np.full(29, 2.0))
     b.close()
-    assert all(kp == 0.0 and kd == 0.0 for _, kp, kd in sdk.written[-1][:29])
+    zeros = robot.written[1:]
+    assert len(zeros) == int(g1mod.CLOSE_SECONDS * g1mod.CLOSE_HZ) and robot.closed
+    assert all(max(c.kp) == 0 and max(c.kd) == 0 for c in zeros)
 
 
 def test_remote_buttons_and_sticks():
@@ -107,19 +105,21 @@ def test_remote_buttons_and_sticks():
         return SimpleNamespace(keys=sum(1 << KEY_BITS[k] for k in buttons), lx=0, ly=ly,
                                rx=rx, ry=0)
 
-    b, sdk = _backend()
+    b, _, _ = _backend(remote_msgs=[])
     r = Remote(b)
-    sdk.subs["rt/wirelesscontroller"](joy("A"))
-    assert r(0)[0] == "init"
-    assert r(0)[0] is None  # held, not pressed again
-    sdk.subs["rt/wirelesscontroller"](joy("R1", ly=0.5, rx=-0.2))
-    mode, inp, _ = r(0)
-    assert mode == "policy" and inp.stick == (0.5, -0.2)
-    sdk.subs["rt/wirelesscontroller"](joy("B"))
-    assert r(0)[1].presses == ["space"]
-    sdk.subs["rt/wirelesscontroller"](joy("R1", "R2"))
-    mode, _, src = r(0)
-    assert mode == "damp" and src == "remote:R2"  # the stop wins
+    b._joy = None
+    for msg, check in [
+        (joy("A"), lambda out: out[0] == "init"),
+        (joy("A"), lambda out: out[0] is None),  # held, not pressed again
+        (joy("R1", ly=0.5, rx=-0.2), lambda out: out[0] == "policy" and out[1].stick == (0.5, -0.2)),
+        (joy("B"), lambda out: out[1].presses == ["space"]),
+        (joy("R1", "R2"), lambda out: out[0] == "damp" and out[2] == "remote:R2"),  # stop wins
+    ]:
+        keys = int(msg.keys)
+        b._joy = g1mod.Joystick(frozenset(k for k, bit in KEY_BITS.items() if keys >> bit & 1),
+                                msg.lx, msg.ly, msg.rx, msg.ry)
+        assert check(r(0))
+    b._stop.set()
 
 
 class _Pol:
@@ -173,11 +173,6 @@ def test_policy_ramps_from_the_held_command(monkeypatch):
     assert [kp[0] for _, kp, _ in steps] == pytest.approx([3, 2.5, 2, 1.5, 1, 1])
     assert [i.presses for i in seen] == [[]] * 4 + [["up"]] * 2  # speed 0 while ramping
 
-
-
-@pytest.fixture(autouse=True)
-def _no_release_delay(monkeypatch):
-    monkeypatch.setattr(g1mod, "RELEASE_DELAY", 0.0)
 
 
 def test_keyboard_presses_and_holds():

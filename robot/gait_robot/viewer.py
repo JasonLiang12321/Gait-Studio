@@ -32,7 +32,7 @@ from pathlib import Path
 
 import numpy as np
 
-from gait_robot.runtime import GUARD_SPEED, Input, projected_gravity
+from gait_robot.runtime import GUARD_SPEED, PERF_KEYS, PERF_WINDOW, Input, projected_gravity
 
 VIEW_HZ = 20
 FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
@@ -174,6 +174,7 @@ class Viewer:
                     if text != shown:
                         self.panel.content = shown = text
                     self.joint_panel.content = self.joints(snap)
+                    self.timing_panel.content = self.timing(snap)
                 except Exception as e:  # noqa: BLE001 -- drawing must never stop the robot
                     print(f"viewer: {e!r}\r")
             time.sleep(1.0 / VIEW_HZ)
@@ -269,6 +270,32 @@ class Viewer:
                 "<tr><th style='text-align:left'>joint</th><th>action</th><th></th>"
                 f"<th>rad/s</th></tr>{''.join(rows)}</table></div>")
 
+    def timing(self, snap: dict) -> str:
+        """The loop's timing breakdown (mean / max ms over the last PERF_WINDOW steps), as
+        ~/sim2real's base_policy prints it. A step has 1000 / control rate ms (20)."""
+        perf, budget = snap["perf"], 1e3 * self.pol.dt
+        rows = []
+        for key in PERF_KEYS:
+            mean, mx = perf.get(key, (float("nan"), float("nan")))
+            if key == "period":  # should be the step itself
+                lv = 0 if mx < 1.25 * budget else 1 if mx < 2 * budget else 2
+            elif key == "total":  # must fit in the step
+                lv = 0 if mx < 0.5 * budget else 1 if mx < budget else 2
+            else:
+                lv = 0
+            num = "—" if math.isnan(mean) else f"{mean:6.2f}"
+            top = "—" if math.isnan(mx) else f"{mx:6.2f}"
+            rows.append(f"<tr style='height:1.45em'><td style='color:{COLORS[lv]}'>●</td>"
+                        f"<td style='{CELL}'>{key}</td><td style='text-align:right'>{num}</td>"
+                        f"<td style='text-align:right'>{top}</td></tr>")
+        head = (f"<div style='{CELL}'>last {PERF_WINDOW} steps · step {budget:.0f} ms · "
+                f"late {snap['late']}</div>")
+        return (f"<div style='{FONT}'>{head}<table style='{TABLE}'><colgroup>"
+                "<col style='width:1.2em'><col><col style='width:26%'><col style='width:26%'>"
+                "</colgroup><tr><th></th><th style='text-align:left'>part</th>"
+                f"<th style='text-align:right'>mean ms</th><th style='text-align:right'>max ms"
+                f"</th></tr>{''.join(rows)}</table></div>")
+
     # -- controls ----------------------------------------------------------------------------
     def _gui(self, remote: bool) -> None:
         """The buttons first (they never move), then the readouts, fixed in size."""
@@ -287,6 +314,8 @@ class Viewer:
         self.show_ghost = gui.add_checkbox("Show the policy's target (blue)", initial_value=False)
         with gui.add_folder("Status"):
             self.panel = gui.add_html(f"<div style='{FONT}'>waiting for the robot</div>")
+        with gui.add_folder("Timing (inference and breakdown)"):
+            self.timing_panel = gui.add_html("")
         with gui.add_folder("Joints: action · speed", expand_by_default=False):
             self.joint_panel = gui.add_html("")
 
@@ -347,5 +376,6 @@ def snapshot(s, ctl) -> dict:
             "action": np.array(ctl.action, float), "mode": ctl.mode, "ramp": ctl.ramp,
             "refuse": None if ctl.mode == "policy" else ctl.refuse_policy(s),
             "tripped": ctl.tripped,
+            "perf": dict(ctl.perf.report),
             "twist": np.array(ctl.policy.twist, float), "late": ctl.overruns,
             "stale": ctl.stale}

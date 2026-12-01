@@ -1,31 +1,40 @@
-"""The real Unitree G1 as a runtime backend, through unitree_sdk2py (DDS over Ethernet).
+"""The real Unitree G1 as a runtime backend: MimicLite's inline path in ~/sim2real
+(rl_policy/robot_io/g1.py, `--robot-io inline --robot g1`), the one its policies run on.
 
-Follows the deploy path proven on G1s in ~/sim2real (scripts/g1/real_bridge.py and
-rl_policy/robot_io/g1_debug_mode.py), in this process instead of behind a ZMQ bridge:
+- startup: g1_debug_mode in its own short-lived process (unitree_sdk2py MotionSwitcherClient
+  releases Unitree's motion controller), then -- only then -- unitree_interface, the C++ G1
+  binding: create_robot(interface, G1, HG), control mode PR (ankles as pitch / roll), one
+  read to prime it. unitree_sdk2py's and unitree_interface's DDS participants cannot both
+  initialise in one process (~/sim2real's G1 setup runbook), hence the subprocess.
+- state: read_low_state() gives the newest state (motor.q / dq in G1_JOINTS order, the
+  policy's; imu.quat w x y z; imu.omega), read once per control step. Not unitree_sdk2py's
+  per-message Python callbacks: on the Jetson those fall behind the robot's ~500 messages a
+  second and the state ends up hundreds of ms old (~/sim2real's record_data.py) -- a policy
+  acting on it shakes violently.
+- commands: create_zero_command() with q_target, kp, kd (dq_target 0, tau_ff 0), then
+  write_low_command(); one per control step, the motor drivers run the PD.
+- remote (--remote only): unitree_sdk2py's rt/wirelesscontroller, read newest-only by a
+  polling thread (as ~/sim2real's UnitreeJoystickController), created after unitree_interface.
+- close(): zero (kp = kd = 0, limp) for CLOSE_SECONDS, so it surely reaches the robot, then
+  unitree_interface's close().
 
-- startup: release Unitree's own motion controller with MotionSwitcherClient (CheckMode /
-  ReleaseMode until no mode is active, 1 s apart), so the low-level commands are the only
-  ones the motors get;
-- state: "rt/lowstate" (unitree_hg LowState_): motor_state[i].q / dq for the joints in
-  G1_JOINTS order (the policy's order), imu_state.quaternion (w x y z), imu_state.gyroscope;
-- commands: "rt/lowcmd" (unitree_hg LowCmd_): mode_pr 0 (ankles as pitch / roll),
-  mode_machine as the robot reports it, every motor mode 1, the joints with q, kp, kd (dq 0,
-  tau 0) and the unused slots with Unitree's stop values, and the CRC; one command per
-  control step (the motor drivers run the PD);
-- joystick: "rt/wirelesscontroller" (unitree_go WirelessController_), buttons as bits of
-  `keys`, sticks lx / ly / rx / ry.
-
-Added here: the robot's mode_machine must be the one the policy was trained for (5: hip
-pitch 7520-14, wrists 4010); read() returns None when the state is older than
-STALE_SECONDS (the runtime then switches to damping); close() leaves the motors damping.
+unitree_interface: the prebuilt aarch64 / Python 3.10 wheel in robot/third_party/wheels (the
+g1 extra installs it; not PyPI's unrelated package of the same name). It needs CycloneDDS
+0.10.2's libddsc.so.0 / libddscxx.so.0, which it does not bundle: DDS_LIBS has them (from
+Unitree's unitree_sdk2, thirdparty/lib/aarch64), loaded here before the binding, so nothing
+has to be on LD_LIBRARY_PATH.
 """
 
 from __future__ import annotations
 
+import ctypes
+import platform
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
-from types import ModuleType
+from pathlib import Path
 
 import numpy as np
 
@@ -44,11 +53,11 @@ G1_JOINTS = (
     "right_elbow_joint", "right_wrist_roll_joint", "right_wrist_pitch_joint",
     "right_wrist_yaw_joint",
 )
-POS_STOP, VEL_STOP = 2.146e9, 16000.0  # Unitree's "no target" values (unused slots)
-MODE_PR = 0  # ankle joints commanded as pitch / roll
-MODE_MACHINE = 5  # the hardware the policy was trained for
-STALE_SECONDS = 0.05  # lowstate arrives at 500 Hz; older than this: no fresh state
-RELEASE_DELAY = 1.0  # s between ReleaseMode tries (as ~/sim2real)
+DDS_LIBS = Path(__file__).resolve().parents[1] / "third_party" / "lib" / "aarch64"
+MODE_MACHINE = 5  # the hardware the policy was trained for (checked if the state reports it)
+STALE_SECONDS = 0.05  # the robot's tick not advancing this long: no fresh state
+CLOSE_SECONDS, CLOSE_HZ = 0.3, 50  # zero sent this long at this rate on close
+JOY_POLL = 0.02  # s between remote reads
 KEY_BITS = {"R1": 0, "L1": 1, "start": 2, "select": 3, "R2": 4, "L2": 5, "A": 8, "B": 9,
             "X": 10, "Y": 11, "up": 12, "right": 13, "down": 14, "left": 15}
 
@@ -62,124 +71,129 @@ class Joystick:
     ry: float
 
 
-def _sdk() -> dict[str, ModuleType | object]:
-    """The unitree_sdk2py pieces used here (imported only when a robot is used)."""
-    from unitree_sdk2py.comm.motion_switcher.motion_switcher_client import MotionSwitcherClient
-    from unitree_sdk2py.core.channel import (
-        ChannelFactoryInitialize,
-        ChannelPublisher,
-        ChannelSubscriber,
-    )
-    from unitree_sdk2py.idl.default import unitree_hg_msg_dds__LowCmd_
+def debug_mode_subprocess(domain_id: int, interface: str) -> None:
+    """g1_debug_mode in its own process (its DDS participant gone before unitree_interface)."""
+    cmd = [sys.executable, "-m", "gait_robot.g1_debug_mode", "--interface", interface,
+           "--domain-id", str(domain_id)]
+    try:
+        subprocess.run(cmd, check=True, timeout=30.0)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError("could not switch the G1 to debug mode (Unitree's motion "
+                           "controller still active?)") from e
+
+
+def load_dds_libs() -> None:
+    """CycloneDDS for unitree_interface, from DDS_LIBS (on the robot's CPU only). Loaded by
+    path before the binding, its libddsc.so.0 / libddscxx.so.0 needs are already met."""
+    if platform.machine() != "aarch64":
+        return
+    for name in ("libddsc.so.0", "libddscxx.so.0"):  # libddscxx needs libddsc: this order
+        ctypes.CDLL(str(DDS_LIBS / name))
+
+
+def _remote_reader(domain_id: int, interface: str):
+    """unitree_sdk2py's rt/wirelesscontroller, newest-only: a zero-arg read()."""
+    from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelSubscriber
     from unitree_sdk2py.idl.unitree_go.msg.dds_ import WirelessController_
-    from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowCmd_, LowState_
-    from unitree_sdk2py.utils.crc import CRC
-    return {"MotionSwitcherClient": MotionSwitcherClient,
-            "ChannelFactoryInitialize": ChannelFactoryInitialize,
-            "ChannelPublisher": ChannelPublisher, "ChannelSubscriber": ChannelSubscriber,
-            "LowCmd_default": unitree_hg_msg_dds__LowCmd_, "LowCmd_": LowCmd_,
-            "LowState_": LowState_, "WirelessController_": WirelessController_, "CRC": CRC}
 
-
-def release_motion_control(sdk: dict, log=print) -> None:
-    """Switch the G1 to debug mode: release Unitree's controller until none is active."""
-    msc = sdk["MotionSwitcherClient"]()
-    msc.SetTimeout(5.0)
-    msc.Init()
-    while True:
-        status, result = msc.CheckMode()
-        if status != 0 or result is None:
-            raise RuntimeError(f"cannot query the G1's motion mode: status={status} {result!r}")
-        if not result.get("name"):
-            log("G1 in debug mode (no motion controller active)")
-            return
-        log(f"releasing the G1 motion mode {result.get('name')!r}")
-        status, _ = msc.ReleaseMode()
-        if status != 0:
-            raise RuntimeError(f"cannot release the G1's motion mode: status={status}")
-        time.sleep(RELEASE_DELAY)
+    ChannelFactoryInitialize(domain_id, interface)
+    sub = ChannelSubscriber("rt/wirelesscontroller", WirelessController_)
+    sub.Init(None, 0)
+    return sub.Read
 
 
 class G1Backend:
-    """read() / send() / close() on a G1, plus joystick()."""
+    """read() / send() / close() on a G1, plus joystick() (with remote=True)."""
 
     def __init__(self, joint_names, interface: str = "enP8p1s0", domain_id: int = 0,
-                 sdk: dict | None = None, log=print, wait_s: float = 5.0):
+                 remote: bool = False, iface=None, debug_mode=debug_mode_subprocess,
+                 remote_reader=_remote_reader, log=print):
         if tuple(joint_names) != G1_JOINTS:
             raise ValueError("the policy's joint order is not the G1's motor order")
-        self.sdk = sdk = sdk or _sdk()
-        self.log = log
         self.J = len(G1_JOINTS)
-        self._lock = threading.Lock()
-        self._state = None
-        self._state_t = 0.0
+        self.log = log
+        self._robot = None
         self._joy = None
-        sdk["ChannelFactoryInitialize"](domain_id, interface)
-        release_motion_control(sdk, log)
-        self._pub = sdk["ChannelPublisher"]("rt/lowcmd", sdk["LowCmd_"])
-        self._pub.Init()
-        self._sub = sdk["ChannelSubscriber"]("rt/lowstate", sdk["LowState_"])
-        self._sub.Init(self._on_state, 10)
-        self._joy_sub = sdk["ChannelSubscriber"]("rt/wirelesscontroller",
-                                                 sdk["WirelessController_"])
-        self._joy_sub.Init(self._on_joy, 10)
-        t0 = time.monotonic()
-        while self._state is None:
-            if time.monotonic() - t0 > wait_s:
-                raise RuntimeError(f"no rt/lowstate from the G1 on {interface!r} "
-                                   f"within {wait_s} s (cable, interface, domain id?)")
-            time.sleep(0.01)
-        mode = int(self._state.mode_machine)
-        if mode != MODE_MACHINE:
-            raise RuntimeError(f"the G1 reports mode_machine {mode}; the policy was trained "
+        self._joy_lock = threading.Lock()
+        self._stop = threading.Event()
+        debug_mode(domain_id, interface)
+        if iface is None:
+            load_dds_libs()
+            try:
+                import unitree_interface as iface
+            except ImportError as e:
+                raise ImportError("unitree_interface is not installed: `uv sync --extra g1` "
+                                  "on the Jetson (quick-and-easy.md)") from e
+        self._robot = iface.create_robot(interface, iface.RobotType.G1, iface.MessageType.HG)
+        self._robot.set_control_mode(iface.ControlMode.PR)
+        first = self._robot.read_low_state()  # prime it, as ~/sim2real
+        mode = getattr(first, "mode_machine", None)
+        if mode is not None and int(mode) != MODE_MACHINE:
+            self.close()
+            raise RuntimeError(f"the G1 reports mode_machine {int(mode)}; the policy was trained "
                                f"for {MODE_MACHINE} (different hip / wrist motors)")
-        self._crc = sdk["CRC"]()
-        self._cmd = sdk["LowCmd_default"]()
-        self._cmd.mode_pr = MODE_PR
-        self._cmd.mode_machine = mode
-        for m in self._cmd.motor_cmd:
-            m.mode, m.q, m.dq, m.kp, m.kd, m.tau = 1, POS_STOP, VEL_STOP, 0.0, 0.0, 0.0
-
-    # -- DDS callbacks (their own threads): keep the latest message --------------------------
-    def _on_state(self, msg) -> None:
-        with self._lock:
-            self._state, self._state_t = msg, time.monotonic()
-
-    def _on_joy(self, msg) -> None:
-        with self._lock:
-            self._joy = msg
+        self._tick, self._tick_t = getattr(first, "tick", None), time.monotonic()
+        if remote:
+            read = remote_reader(domain_id, interface)
+            threading.Thread(target=self._poll_remote, args=(read,), daemon=True).start()
 
     # -- backend ----------------------------------------------------------------------------
     def read(self) -> RobotState | None:
-        with self._lock:
-            msg, t = self._state, self._state_t
-        if msg is None or time.monotonic() - t > STALE_SECONDS:
-            return None
-        ms = msg.motor_state
+        ls = self._robot.read_low_state()
+        tick = getattr(ls, "tick", None)
+        now = time.monotonic()
+        if tick is not None:  # the robot's own clock: not advancing = no fresh state
+            if tick != self._tick:
+                self._tick, self._tick_t = tick, now
+            elif now - self._tick_t > STALE_SECONDS:
+                return None
         return RobotState(
-            joint_pos=np.array([ms[i].q for i in range(self.J)], dtype=np.float64),
-            joint_vel=np.array([ms[i].dq for i in range(self.J)], dtype=np.float64),
-            quat=np.array(msg.imu_state.quaternion, dtype=np.float64),
-            gyro=np.array(msg.imu_state.gyroscope, dtype=np.float64))
+            joint_pos=np.asarray(ls.motor.q[: self.J], dtype=np.float64).copy(),
+            joint_vel=np.asarray(ls.motor.dq[: self.J], dtype=np.float64).copy(),
+            quat=np.asarray(ls.imu.quat, dtype=np.float64).copy(),
+            gyro=np.asarray(ls.imu.omega, dtype=np.float64).copy())
 
     def send(self, q: np.ndarray, kp: np.ndarray, kd: np.ndarray) -> None:
-        for i, m in enumerate(self._cmd.motor_cmd[: self.J]):
-            m.q, m.dq, m.kp, m.kd, m.tau = float(q[i]), 0.0, float(kp[i]), float(kd[i]), 0.0
-        self._cmd.crc = self._crc.Crc(self._cmd)
-        self._pub.Write(self._cmd)
+        cmd = self._robot.create_zero_command()
+        cmd.q_target = np.asarray(q, dtype=np.float32).copy()
+        cmd.dq_target = np.zeros(self.J, dtype=np.float32)
+        cmd.tau_ff = np.zeros(self.J, dtype=np.float32)
+        cmd.kp = np.asarray(kp, dtype=np.float32).tolist()
+        cmd.kd = np.asarray(kd, dtype=np.float32).tolist()
+        self._robot.write_low_command(cmd)
+
+    # -- remote -----------------------------------------------------------------------------
+    def _poll_remote(self, read) -> None:
+        while not self._stop.is_set():
+            try:
+                msg = read()
+                if msg is not None:
+                    keys = int(getattr(msg, "keys", 0))
+                    joy = Joystick(
+                        buttons=frozenset(k for k, b in KEY_BITS.items() if keys >> b & 1),
+                        lx=float(msg.lx), ly=float(msg.ly), rx=float(msg.rx), ry=float(msg.ry))
+                    with self._joy_lock:
+                        self._joy = joy
+            except Exception:  # noqa: BLE001, S110 -- a bad message: keep polling
+                pass
+            time.sleep(JOY_POLL)
 
     def joystick(self) -> Joystick | None:
-        with self._lock:
-            msg = self._joy
-        if msg is None:
-            return None
-        keys = int(getattr(msg, "keys", 0))
-        return Joystick(buttons=frozenset(k for k, b in KEY_BITS.items() if keys >> b & 1),
-                        lx=float(msg.lx), ly=float(msg.ly), rx=float(msg.rx), ry=float(msg.ry))
+        with self._joy_lock:
+            return self._joy
 
     def close(self) -> None:
-        """Leave the motors at zero: no stiffness and no damping (limp), not holding a last
-        target forever."""
-        s = self.read()
-        if s is not None:
-            self.send(s.joint_pos, np.zeros(self.J), np.zeros(self.J))
+        """Zero (kp = kd = 0: limp, no resistance) for CLOSE_SECONDS, then let go."""
+        self._stop.set()
+        if self._robot is None:
+            return
+        try:
+            q = np.asarray(self._robot.read_low_state().motor.q[: self.J], dtype=np.float64)
+            for _ in range(int(CLOSE_SECONDS * CLOSE_HZ)):
+                self.send(q, np.zeros(self.J), np.zeros(self.J))
+                time.sleep(1.0 / CLOSE_HZ)
+        finally:
+            close = getattr(self._robot, "close", None)
+            if callable(close):
+                close()
+            self._robot = None
