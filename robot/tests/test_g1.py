@@ -96,7 +96,10 @@ def test_close_leaves_motors_at_zero(monkeypatch):
     b.send(np.zeros(29), np.full(29, 40.0), np.full(29, 2.0))
     b.close()
     zeros = robot.written[1:]
-    assert len(zeros) == int(g1mod.CLOSE_SECONDS * g1mod.CLOSE_HZ) and robot.closed
+    assert len(zeros) == int(g1mod.CLOSE_SECONDS * g1mod.CLOSE_HZ)
+    assert not robot.closed and b._robot is robot  # never destroyed mid-process: DDS aborts
+    b.close()  # a second close sends nothing more
+    assert len(robot.written) == 1 + len(zeros)
     assert all(max(c.kp) == 0 and max(c.kd) == 0 for c in zeros)
 
 

@@ -15,8 +15,10 @@
   write_low_command(); one per control step, the motor drivers run the PD.
 - remote (--remote only): unitree_sdk2py's rt/wirelesscontroller, read newest-only by a
   polling thread (as ~/sim2real's UnitreeJoystickController), created after unitree_interface.
-- close(): zero (kp = kd = 0, limp) for CLOSE_SECONDS, so it surely reaches the robot, then
-  unitree_interface's close().
+- close(): zero (kp = kd = 0, limp) for CLOSE_SECONDS, so it surely reaches the robot. The
+  binding has no close(): its object is kept alive (_KEEP) until the process ends, as
+  ~/sim2real does. Dropping it runs its C++ destructor mid-process, which aborts in CycloneDDS
+  (EntityDelegate::prevent_callbacks: Assertion `false') and left the motors damped.
 
 unitree_interface: the prebuilt aarch64 / Python 3.10 wheel in robot/third_party/wheels (the
 g1 extra installs it; not PyPI's unrelated package of the same name). It needs CycloneDDS
@@ -57,6 +59,7 @@ DDS_LIBS = Path(__file__).resolve().parents[1] / "third_party" / "lib" / "aarch6
 MODE_MACHINE = 5  # the hardware the policy was trained for (checked if the state reports it)
 STALE_SECONDS = 0.05  # the robot's tick not advancing this long: no fresh state
 CLOSE_SECONDS, CLOSE_HZ = 0.3, 50  # zero sent this long at this rate on close
+_KEEP: list = []  # unitree_interface robots, never destroyed before the process ends
 JOY_POLL = 0.02  # s between remote reads
 KEY_BITS = {"R1": 0, "L1": 1, "start": 2, "select": 3, "R2": 4, "L2": 5, "A": 8, "B": 9,
             "X": 10, "Y": 11, "up": 12, "right": 13, "down": 14, "left": 15}
@@ -113,6 +116,7 @@ class G1Backend:
         self.J = len(G1_JOINTS)
         self.log = log
         self._robot = None
+        self._closed = False
         self._joy = None
         self._joy_lock = threading.Lock()
         self._stop = threading.Event()
@@ -125,6 +129,7 @@ class G1Backend:
                 raise ImportError("unitree_interface is not installed: `uv sync --extra g1` "
                                   "on the Jetson (quick-and-easy.md)") from e
         self._robot = iface.create_robot(interface, iface.RobotType.G1, iface.MessageType.HG)
+        _KEEP.append(self._robot)
         self._robot.set_control_mode(iface.ControlMode.PR)
         first = self._robot.read_low_state()  # prime it, as ~/sim2real
         mode = getattr(first, "mode_machine", None)
@@ -183,17 +188,13 @@ class G1Backend:
             return self._joy
 
     def close(self) -> None:
-        """Zero (kp = kd = 0: limp, no resistance) for CLOSE_SECONDS, then let go."""
+        """Zero (kp = kd = 0: limp, no resistance) for CLOSE_SECONDS. The robot object stays
+        alive (_KEEP): destroying it mid-process aborts in CycloneDDS."""
         self._stop.set()
-        if self._robot is None:
+        if self._robot is None or self._closed:
             return
-        try:
-            q = np.asarray(self._robot.read_low_state().motor.q[: self.J], dtype=np.float64)
-            for _ in range(int(CLOSE_SECONDS * CLOSE_HZ)):
-                self.send(q, np.zeros(self.J), np.zeros(self.J))
-                time.sleep(1.0 / CLOSE_HZ)
-        finally:
-            close = getattr(self._robot, "close", None)
-            if callable(close):
-                close()
-            self._robot = None
+        self._closed = True
+        q = np.asarray(self._robot.read_low_state().motor.q[: self.J], dtype=np.float64)
+        for _ in range(int(CLOSE_SECONDS * CLOSE_HZ)):
+            self.send(q, np.zeros(self.J), np.zeros(self.J))
+            time.sleep(1.0 / CLOSE_HZ)
