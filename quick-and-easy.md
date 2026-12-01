@@ -118,7 +118,8 @@ pair beside it, put the same `GAIT_LINK_PORT=<base>` in front of both commands, 
 - The robot must report **mode_machine 5**. The program refuses to start otherwise.
 - Use the stock rubber hands.
 
-It runs on the G1's onboard Jetson, as ~/sim2real's tracking.py does with `--robot-io inline`.
+It runs on the G1's onboard Jetson, the way MimicLite's policies run there (sim2real's
+`--robot-io inline`).
 There the robot's network interface is `enP8p1s0`, which is the default.
 
 **Once:** copy the export to the Jetson. `deploy/` is git-ignored, so `git pull` alone
@@ -127,6 +128,23 @@ won't bring it.
 ```bash
 rsync -a deploy/exaggerated_walk <user>@<jetson>:~/custom_walk/deploy/
 ```
+
+**Once on the Jetson:**
+
+```bash
+cd ~/custom_walk/robot
+uv sync --extra g1
+```
+
+This also installs `unitree_interface`, the C++ G1 binding MimicLite runs on, from the wheel
+in [robot/third_party/wheels](robot/third_party/wheels/) (ARM with Python 3.10 only). Two
+things to know:
+- Don't `pip install unitree-interface` from PyPI. That's an unrelated pure-Python package
+  with the same name and version.
+- The binding needs CycloneDDS 0.10.2 (`libddsc`, `libddscxx`), which isn't inside the
+  wheel. The repo carries Unitree's builds in
+  [robot/third_party/lib/aarch64](robot/third_party/lib/aarch64/), and `g1.py` loads them
+  before the binding, so nothing needs installing or adding to `LD_LIBRARY_PATH`.
 
 **On the Jetson:**
 
@@ -199,6 +217,7 @@ line per network address of the Jetson. From the laptop, either:
 | **Blue ghost** (off by default; tick "Show the policy's target") | The pose the policy commands. The gap to the robot is mostly torque: `kp·(target − measured)`, so standing knees and ankles sit 15–40° off. In damp and init the policy runs on the live measurements but **nothing it outputs is sent** (the preview), so you see what it would do before `m`. In policy mode, it's the actual target. |
 | **Checks** (green / orange / red) | tilt and gravity vector, gyro, joints within limits, the policy's largest action (training: 99 % under 2.1), its target against the measured pose, late and stale steps |
 | **Buttons** (top of the panel, fixed in place) | Init, Policy, Damp, speed and turn; same as the keys. A damp from any source wins. |
+| **Timing** (folder) | the control loop's breakdown, as sim2real's `tracking.py` prints it: mean and max ms over the last 100 steps for read state, inputs, observe, policy (ONNX inference), control, send, the total step and the period (20 ms). Total goes orange past 10 ms and red past 20 ms; period goes orange past 25 ms. |
 | **Joints: action · speed** (folder) | every joint's raw action (bar: \|action\| out of 8) and measured speed (rad/s) |
 
 In a healthy walk the checks are mostly green. In the sim, re-hanging a robot that was in
@@ -247,11 +266,11 @@ torque, so `tau` is 0.
 
 | | Real G1: [g1.py](robot/gait_robot/g1.py) `G1Backend` | Stand-in: [link.py](robot/gait_robot/link.py) `SimBackend` ↔ [sim.py](robot/gait_robot/sim.py) |
 |---|---|---|
-| state | DDS `rt/lowstate`: motor q/dq, IMU quaternion and gyro | ZMQ `low_state` on port 5690, every 2 ms |
-| command | DDS `rt/lowcmd` | ZMQ `low_cmd` on 5691. The sim runs the PD at 500 Hz with torque motors. |
-| inputs | DDS `rt/wirelesscontroller` | keyboard. ZMQ `sim_ctl` on 5692 carries band and reset messages. |
-| startup | MotionSwitcherClient releases Unitree's control; checks mode_machine 5 and joint order | waits for the sim's first state |
-| exit (Ctrl-C) | zero: kp = kd = 0 (limp) | zero: kp = kd = 0 (limp) |
+| state | `unitree_interface.read_low_state()`, the newest state, once per step: motor q/dq, IMU quaternion and gyro | ZMQ `low_state` on port 5690, every 2 ms |
+| command | `write_low_command()`: q, kp, kd (dq 0, tau 0), PR mode | ZMQ `low_cmd` on 5691. The sim runs the PD at 500 Hz with torque motors. |
+| inputs | keyboard, or with `--remote` unitree_sdk2py `rt/wirelesscontroller` read newest-only | keyboard. ZMQ `sim_ctl` on 5692 carries band and reset messages. |
+| startup | a helper process releases Unitree's control (MotionSwitcherClient), then `unitree_interface` starts; checks mode_machine 5 and joint order | waits for the sim's first state |
+| exit (Ctrl-C) | zero: kp = kd = 0 (limp), sent for 0.3 s so it surely arrives, then `close()` | zero: kp = kd = 0 (limp) |
 
 ### File map: deployment only
 
@@ -262,7 +281,8 @@ torque, so `tau` is 0.
 | [robot/gait_robot/runtime.py](robot/gait_robot/runtime.py) | observation terms, `DeployPolicy`, `Controller` (modes, ramp, preview), the 50 Hz `run` loop, the watchdog |
 | [robot/gait_robot/robot.py](robot/gait_robot/robot.py) | `gait-robot`: CLI, keyboard, remote, status display, recording |
 | [robot/gait_robot/viewer.py](robot/gait_robot/viewer.py) | the policy-check viewer: measured robot, policy ghost, checks, buttons |
-| [robot/gait_robot/g1.py](robot/gait_robot/g1.py) | real G1 backend (unitree_sdk2py, following ~/sim2real's tested path) |
+| [robot/gait_robot/g1.py](robot/gait_robot/g1.py) | real G1 backend: MimicLite's inline path (`unitree_interface`), as ~/sim2real `--robot-io inline` |
+| [robot/gait_robot/g1_debug_mode.py](robot/gait_robot/g1_debug_mode.py) | releases Unitree's motion controller, run as its own process before `unitree_interface` |
 | [robot/gait_robot/sim.py](robot/gait_robot/sim.py) | `gait-robot-sim`: MuJoCo stand-in, PD, elastic-band gantry, viewer |
 | [robot/gait_robot/link.py](robot/gait_robot/link.py) | ZMQ link between the sim and the controller |
 | [robot/gait_robot/check.py](robot/gait_robot/check.py) | `gait-deploy-check`: parity against `trace.npz` |
@@ -277,3 +297,8 @@ torque, so `tau` is 0.
   back-to-back steps; none are skipped. Watch `late` in the status line, especially on the
   Orin, where inference hasn't been timed yet.
 - **Real robot:** not tested yet. The first session is on the gantry.
+
+
+### CHECK wheel load (Jetson)
+
+uv run --extra g1 python -c "from gait_robot.g1 import load_dds_libs; load_dds_libs(); import unitree_interface; print('unitree_interface OK')"

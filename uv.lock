@@ -449,6 +449,7 @@ requires-dist = [
     { name = "onnxruntime" },
     { name = "pyyaml" },
     { name = "pyzmq", specifier = ">=27.3.0" },
+    { name = "unitree-interface", marker = "python_full_version == '3.10.*' and platform_machine == 'aarch64' and extra == 'g1'", path = "robot/third_party/wheels/unitree_interface-0.1.0-cp310-cp310-linux_aarch64.whl" },
     { name = "unitree-sdk2py", marker = "extra == 'g1'", git = "https://github.com/EGalahad/unitree_sdk2_python.git?rev=df04a6b1924f913a45186d77ebf89d7d2a8102af" },
     { name = "viser", specifier = ">=1.1.1" },
 ]
