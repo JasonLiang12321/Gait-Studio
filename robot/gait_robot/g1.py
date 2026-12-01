@@ -139,7 +139,6 @@ class G1Backend:
         self._cmd.mode_machine = mode
         for m in self._cmd.motor_cmd:
             m.mode, m.q, m.dq, m.kp, m.kd, m.tau = 1, POS_STOP, VEL_STOP, 0.0, 0.0, 0.0
-        self._last_kd = np.zeros(self.J)
 
     # -- DDS callbacks (their own threads): keep the latest message --------------------------
     def _on_state(self, msg) -> None:
@@ -166,7 +165,6 @@ class G1Backend:
     def send(self, q: np.ndarray, kp: np.ndarray, kd: np.ndarray) -> None:
         for i, m in enumerate(self._cmd.motor_cmd[: self.J]):
             m.q, m.dq, m.kp, m.kd, m.tau = float(q[i]), 0.0, float(kp[i]), float(kd[i]), 0.0
-        self._last_kd = np.array(kd, dtype=np.float64)
         self._cmd.crc = self._crc.Crc(self._cmd)
         self._pub.Write(self._cmd)
 
@@ -180,9 +178,8 @@ class G1Backend:
                         lx=float(msg.lx), ly=float(msg.ly), rx=float(msg.rx), ry=float(msg.ry))
 
     def close(self) -> None:
-        """Leave the motors damping (no stiffness): the robot sags instead of holding a
-        last target forever."""
+        """Leave the motors at zero: no stiffness and no damping (limp), not holding a last
+        target forever."""
         s = self.read()
         if s is not None:
-            kd = self._last_kd if self._last_kd.any() else np.ones(self.J)
-            self.send(s.joint_pos, np.zeros(self.J), kd)
+            self.send(s.joint_pos, np.zeros(self.J), np.zeros(self.J))

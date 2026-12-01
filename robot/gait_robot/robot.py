@@ -10,7 +10,7 @@ The motors start damping (no stiffness); the robot hangs on the gantry.
     i        init: to the default pose (10 s)       A
     m        policy: ramp 2 s from the held          R1
              command to the policy's, then walk
-    o        damp: no stiffness -- the stop         R2  (also on lost state / Ctrl-C)
+    o        damp: no stiffness -- the stop         R2  (also on lost state)
     up / w   speed + 0.05 m/s (kept)                left stick forward: speed
     down / s speed - 0.05 m/s                       right stick sideways: turn
     a / d    turn left / right while held
@@ -246,7 +246,7 @@ def main() -> None:
 
     keys = ("A init, R1 policy, R2 damp (stop), B speed 0" if a.remote else
             "i init, m policy, o damp (stop), w/s speed, a/d turn, space speed 0")
-    print(f"motors damping. {keys}. Ctrl-C quits.\r")
+    print(f"motors damping. {keys}. Ctrl-C quits (motors zero: limp).\r")
     s_last = [None]
     try:
         run(backend, ctl, events, float("inf"),
@@ -254,14 +254,14 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        if s_last[0] is not None:  # leave the motors damping
-            backend.send(s_last[0].joint_pos, np.zeros_like(pol.kp), pol.kd)
+        if s_last[0] is not None:  # zero: no stiffness, no damping -- the motors go limp
+            backend.send(s_last[0].joint_pos, np.zeros_like(pol.kp), np.zeros_like(pol.kd))
         backend.close()
         if isinstance(inputs, Keyboard):
             inputs.close()
         if viewer is not None:
             viewer.close()
-        print("motors damping; exit")
+        print("motors zero (no stiffness, no damping); exit")
         if a.record and rec:
             t, mode, q, dq, quat, gyro, cmd, act = zip(*rec)
             np.savez(a.record, t=np.array(t), mode=np.array(mode), joint_pos=np.array(q),

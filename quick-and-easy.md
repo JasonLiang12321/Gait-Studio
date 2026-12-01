@@ -151,7 +151,7 @@ At startup it releases Unitree's own motion controller, then the motors sit in *
 | `w` / ↑, `s` / ↓ | left stick forward | speed ± 0.05 m/s per press, 0 to 0.853 m/s |
 | `a` / ←, `d` / → (held) | right stick sideways | turn ± 0.5 rad/s |
 | space | B | speed 0 |
-| Ctrl-C | | quit, leaving the motors damping |
+| Ctrl-C | | quit, leaving the motors at **zero**: no stiffness, no damping (limp) |
 
 **Session order:**
 1. `i` while hanging.
@@ -251,7 +251,7 @@ torque, so `tau` is 0.
 | command | DDS `rt/lowcmd` | ZMQ `low_cmd` on 5691. The sim runs the PD at 500 Hz with torque motors. |
 | inputs | DDS `rt/wirelesscontroller` | keyboard. ZMQ `sim_ctl` on 5692 carries band and reset messages. |
 | startup | MotionSwitcherClient releases Unitree's control; checks mode_machine 5 and joint order | waits for the sim's first state |
-| exit | damping | damping |
+| exit (Ctrl-C) | zero: kp = kd = 0 (limp) | zero: kp = kd = 0 (limp) |
 
 ### File map: deployment only
 

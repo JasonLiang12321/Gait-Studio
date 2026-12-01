@@ -95,11 +95,11 @@ def test_stale_state_reads_none(monkeypatch):
     assert b.read() is None
 
 
-def test_close_leaves_motors_damping():
+def test_close_leaves_motors_at_zero():
     b, sdk = _backend()
     b.send(np.zeros(29), np.full(29, 40.0), np.full(29, 2.0))
     b.close()
-    assert all(kp == 0.0 and kd == 2.0 for _, kp, kd in sdk.written[-1][:29])
+    assert all(kp == 0.0 and kd == 0.0 for _, kp, kd in sdk.written[-1][:29])
 
 
 def test_remote_buttons_and_sticks():
