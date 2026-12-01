@@ -78,7 +78,23 @@ def test_init_acts_from_policy_and_restarts():
     assert ctl.mode == "init"
     assert sum("init via" in m for m in logs) == 3  # pressing i again restarts it
     q, kp = b.sent[5]  # the step i was pressed in policy: init's blend, from the pose now
-    assert kp.tolist() == [10.0, 10.0] and q == pytest.approx(0.3 * (1 - pol.dt / 10.0))
+    assert kp.tolist() == [10.0, 10.0] and q == pytest.approx(0.3)  # progress 0: hold it
+
+
+def test_init_blends_from_the_measured_pose():
+    """tracking.py's "i": q + (default - q) * progress, progress 0 -> 1 over INIT_STEPS,
+    each step from the pose measured then."""
+    from gait_robot.runtime import INIT_STEPS, Input, RobotState
+
+    pol = Pol()
+    ctl = Controller(pol)
+    at = lambda q: RobotState(joint_pos=np.full(2, q), joint_vel=np.zeros(2),
+                              quat=np.array([1.0, 0, 0, 0]), gyro=np.zeros(3))
+    ctl.set_mode("init", at(1.0))
+    qs = [ctl.step(at(1.0), Input())[0][0] for _ in range(INIT_STEPS + 5)]
+    assert qs[0] == pytest.approx(1.0) and qs[INIT_STEPS // 2] == pytest.approx(0.5)
+    assert qs[-1] == pytest.approx(0.0)  # full: the default pose, wherever the joint is
+    assert ctl.step(at(0.4), Input())[0][0] == pytest.approx(0.0)
 
 
 def test_stalled_loop_is_damped_by_the_watchdog():

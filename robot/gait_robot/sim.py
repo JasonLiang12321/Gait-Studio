@@ -14,6 +14,8 @@ nominal physics). What differs from training is what a deployment changes:
   (hang the robot again, at the start).
 
 The viewer (mjviser, Python >= 3.11: run this from the training environment) is optional.
+Its "Keyboard teleop in the browser" sends this window's keys to gait-robot (as gait-robot's
+own viewer does; browser_keys.py).
 --record saves the ground truth (pelvis pose, feet) at 50 Hz when the program stops.
 """
 
@@ -25,6 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
+from gait_robot.browser_keys import KEY_PORT
 from gait_robot.link import SimLink
 
 PD_HZ = 500
@@ -110,13 +113,14 @@ class Sim:
 
 
 def serve(export_dir: Path, viewer_port: int | None, noslip: int | None = None,
-          record: Path | None = None, stop=None, ready=None) -> None:
+          record: Path | None = None, stop=None, ready=None, keys_port: int | None = None
+          ) -> None:
     """The real-time loop: PD + band + step at PD_HZ, low_state out every step, low_cmd and
     sim_ctl in. Until Ctrl-C (or `stop` is set, for scripted runs)."""
     sim = Sim(Path(export_dir), noslip)
     link = SimLink()
     J = len(sim.qadr)
-    gui = _Viewer(sim, viewer_port) if viewer_port else None
+    gui = _Viewer(sim, viewer_port, keys_port) if viewer_port else None
     log = []
     dt = sim.m.opt.timestep
     rec_every, view_every = PD_HZ // RECORD_HZ, PD_HZ // VIEW_HZ
@@ -164,7 +168,7 @@ def serve(export_dir: Path, viewer_port: int | None, noslip: int | None = None,
 class _Viewer:
     """mjviser scene plus the gantry / reset controls (as ~/sim2real's base_sim GUI)."""
 
-    def __init__(self, sim: Sim, port: int):
+    def __init__(self, sim: Sim, port: int, keys_port: int | None = None):
         import viser
         from mjviser import ViserMujocoScene
 
@@ -181,6 +185,11 @@ class _Viewer:
             self.enabled = gui.add_checkbox("Enabled", initial_value=True)
             self.length = gui.add_slider("Length", min=0.0, max=2.0, step=0.05,
                                          initial_value=0.0)
+        if keys_port:  # this window's keys to gait-robot (browser_keys.py)
+            from gait_robot.browser_keys import add_teleop
+
+            with gui.add_folder("Teleop (gait-robot)"):
+                add_teleop(self.server, keys_port)
         self._shown = (sim.band_on, sim.band_len)
         print(f"viewer: http://localhost:{port}")
 
@@ -210,8 +219,12 @@ def main() -> None:
     ap.add_argument("--noslip", type=int, default=None,
                     help="MuJoCo no-slip iterations (default: as trained, 0)")
     ap.add_argument("--record", type=Path, help="save the ground truth here on exit")
+    ap.add_argument("--keys-port", type=int, default=KEY_PORT,
+                    help="gait-robot's browser-key port (its --viewer-port + 1), for the "
+                         "window's keyboard teleop")
     a = ap.parse_args()
-    serve(a.export_dir, None if a.no_viewer else a.port, a.noslip, a.record)
+    serve(a.export_dir, None if a.no_viewer else a.port, a.noslip, a.record,
+          keys_port=a.keys_port)
 
 
 if __name__ == "__main__":

@@ -59,10 +59,16 @@ def test_action_history_starts_at_zero():
 def test_twist_keys_and_clamp():
     p = _Policy()
     tw = TwistCommand(max_speed=0.12, max_turn=0.5)
-    tw.update(None, Input(presses=["up", "w", "up"]), p)  # 0.15 -> clamped
+    tw.update(None, Input(presses=["up", "e", "up"]), p)  # 0.15 -> clamped; w not held
+    assert np.allclose(p.twist, [0, 0, 0]) and tw.speed == 0.12
+    tw.update(None, Input(held={"w"}), p)  # walk at the set speed
     assert np.allclose(p.twist, [0.12, 0, 0])
-    tw.update(None, Input(held={"a"}), p)
-    assert np.allclose(p.twist, [0.12, 0, 0.5])
+    tw.update(None, Input(presses=["q"], held={"w", "a"}), p)
+    assert np.allclose(p.twist, [0.07, 0, 0.5])
+    tw.update(None, Input(held={"a"}), p)  # w let go: stop, still turning
+    assert np.allclose(p.twist, [0, 0, 0.5])
+    tw.reset(None, p)  # a mode change keeps the set speed
+    assert tw.speed == 0.07
     tw.update(None, Input(presses=["space"], held={"right"}), p)
     assert np.allclose(p.twist, [0, 0, -0.5])
     tw.update(None, Input(stick=(0.5, 0.05)), p)  # half stick, inside the deadzone sideways

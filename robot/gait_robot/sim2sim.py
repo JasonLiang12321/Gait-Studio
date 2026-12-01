@@ -27,15 +27,15 @@ import numpy as np
 
 from gait_robot.runtime import Controller, DeployPolicy, Input, run
 
-GANTRY = {"init": 0.5, "lower": 8.0, "policy": 11.0, "release": 13.0}  # s (init: 10 s)
+GANTRY = {"init": 0.5, "lower": 8.0, "policy": 11.0, "release": 13.0}  # s (init: 2 s)
 BAND_LOWERED = 1.3  # band length (m) once lowered: the feet carry most of the weight
 TIMELINE = (  # (time s, key presses, held keys, segment)
     (16.0, (), (), "stand"),
-    (21.0, ("up",) * 6, (), "walk 0.30"),
-    (31.0, ("up",) * 6, (), "walk 0.60"),
-    (41.0, (), ("a",), "walk 0.60 + turn left"),
-    (47.0, ("up",) * 5, (), "walk 0.85"),
-    (57.0, ("down",) * 17, (), "stop"),
+    (21.0, ("e",) * 6, ("w",), "walk 0.30"),
+    (31.0, ("e",) * 6, ("w",), "walk 0.60"),
+    (41.0, (), ("w", "a"), "walk 0.60 + turn left"),
+    (47.0, ("e",) * 5, ("w",), "walk 0.85"),
+    (57.0, (), (), "stop"),
     (62.0, (), ("d",), "turn in place right"),
     (70.0, (), (), "stand"),
 )

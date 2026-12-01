@@ -7,14 +7,20 @@
 The motors start damping (no stiffness); the robot hangs on the gantry.
 
     keyboard (this terminal)                     Unitree remote (--remote, real G1)
-    i        init: to the default pose (10 s)       A
+    i        init: to the default pose (2 s)        A
     m        policy: ramp 2 s from the held          R1
              command to the policy's, then walk
     o        damp: no stiffness -- the stop         R2  (also on lost state)
-    up / w   speed + 0.05 m/s (kept)                left stick forward: speed
-    down / s speed - 0.05 m/s                       right stick sideways: turn
+    w        walk at the set speed while held       left stick forward: speed
+    e / up   set speed + 0.05 m/s (kept)            right stick sideways: turn
+    q / down set speed - 0.05 m/s
     a / d    turn left / right while held
-    space    speed 0                                B
+    space    set speed 0                            B
+
+A terminal repeats only the newest key held: w stays held while a / d repeat after it, but
+let go of a / d with w still down and the robot stops (press w again). The viewer's
+"Keyboard teleop in the browser" takes the same keys from the browser, without that limit
+(browser_keys.py).
 
 The viewer (http://localhost:8091, --no-viewer to skip; viewer.py) draws the robot from
 what the policy receives (encoders, IMU), a blue ghost of the pose the policy commands --
@@ -36,10 +42,11 @@ from typing import ClassVar
 
 import numpy as np
 
-from gait_robot.runtime import Controller, DeployPolicy, Input, run
+from gait_robot.runtime import Controller, DeployPolicy, Input, TwistCommand, run
 
 BUTTON_MODES = {"A": "init", "R1": "policy", "R2": "damp"}
 KEY_MODES = {"i": "init", "m": "policy", "o": "damp"}  # ~/sim2real's, m as tracking.py
+TURN_KEYS = {"a", "d", "left", "right"}
 VIEWER_PORT = 8091  # (gait-robot-sim's viewer is on 8090)
 
 
@@ -71,7 +78,10 @@ class Keyboard:
     """This terminal's keys -> (mode, Input) events. Every character is one press (so
     holding w keeps stepping the speed through auto-repeat); a key counts as held while its
     characters keep coming: HOLD_FIRST s after the first (the terminal's auto-repeat
-    delay), HOLD_REPEAT s once repeating. ~/sim2real's mode keys (i, ], o)."""
+    delay), HOLD_REPEAT s once repeating. ~/sim2real's mode keys (i, ], o).
+
+    w (walk) stays held while a turn key repeats after it: the terminal repeats only the
+    newest key, so w + a would otherwise read as a alone."""
 
     HOLD_FIRST, HOLD_REPEAT = 0.6, 0.15
     ARROWS: ClassVar[dict[str, str]] = {"A": "up", "B": "down", "C": "right", "D": "left"}
@@ -82,6 +92,7 @@ class Keyboard:
         self.mode_key = ""
         self.presses: list[str] = []
         self._seen: dict[str, tuple[float, int]] = {}  # key -> (last time, count)
+        self._walking = False  # w held, or a turn key held since it was
         self._stop = threading.Event()
         self._saved = None
         if listen:
@@ -146,6 +157,9 @@ class Keyboard:
 
     def __call__(self, t: float):
         held = self.held()
+        self._walking = "w" in held or (self._walking and bool(TURN_KEYS & held))
+        if self._walking:
+            held.add("w")
         with self._lock:
             mode, self.mode = self.mode, None
             presses, self.presses = self.presses, []
@@ -228,7 +242,8 @@ def main() -> None:
     events = Events(inputs, viewer)
     rec: list[tuple] = []
     last_print = [0.0]
-    shown = [(0.0, 0.0), -1.0]  # the command last printed, when
+    shown = [(0.0, 0.0, 0.0), -1.0]  # the command and set speed last printed, when
+    tw = next((t for t in pol.terms.values() if isinstance(t, TwistCommand)), None)
 
     def on_step(t, s, c):
         if a.record:
@@ -236,16 +251,19 @@ def main() -> None:
                         s.quat.copy(), s.gyro.copy(), pol.twist.copy(), c.action.copy()))
         if viewer is not None:
             viewer.show(snapshot(s, c))
-        cmd = (round(float(pol.twist[0]), 2), round(float(pol.twist[2]), 2))
+        setp = round(tw.speed, 2) if tw is not None else 0.0
+        cmd = (round(float(pol.twist[0]), 2), round(float(pol.twist[2]), 2), setp)
         if cmd != shown[0] and t - shown[1] >= 0.1:  # changes, at most 10 a second
             shown[:] = [cmd, t]
-            print(f"t={t:6.1f}s  speed {cmd[0]:.2f} m/s  turn {cmd[1]:+.2f} rad/s\r")
+            print(f"t={t:6.1f}s  speed {cmd[0]:.2f} m/s (set {setp:.2f})"
+                  f"  turn {cmd[1]:+.2f} rad/s\r")
         if t - last_print[0] >= 5.0:
             last_print[0] = t
             print(f"t={t:6.1f}s  {status(c)}\r")
 
     keys = ("A init, R1 policy, R2 damp (stop), B speed 0" if a.remote else
-            "i init, m policy, o damp (stop), w/s speed, a/d turn, space speed 0")
+            "i init, m policy, o damp (stop), w walk (held), q/e set speed, a/d turn, "
+            "space set speed 0")
     print(f"motors damping. {keys}. Ctrl-C quits (motors zero: limp).\r")
     s_last = [None]
     try:

@@ -15,7 +15,8 @@ it, and whether the inputs look sane -- in the browser (http://localhost:8091).
 - Checks: tilt, gyro, joints in range, the size of the policy's action, how far its target
   is from the measured pose, late / stale steps, whether "policy" would start now and the
   guard's last trip (runtime.Controller) -- green, orange, red.
-- Controls: the same as the keys (Init / Policy / Damp, speed, turn).
+- Controls: the same as the keys (Init / Policy / Damp, walk, set speed, turn), and a
+  green speed bar: the commanded speed, a tick at the set speed, full width the top speed.
 
 The robot does not know where it is: the pelvis is drawn over the origin, its height set so
 the lowest foot touches the floor (on the gantry it is drawn standing). Plain viser (not
@@ -32,11 +33,16 @@ from pathlib import Path
 
 import numpy as np
 
-from gait_robot.runtime import GUARD_SPEED, PERF_KEYS, PERF_WINDOW, Input, projected_gravity
+from gait_robot.browser_keys import KeyServer, add_teleop
+from gait_robot.robot import KEY_MODES
+from gait_robot.runtime import (GUARD_SPEED, PERF_KEYS, PERF_WINDOW, Input, TwistCommand,
+                                projected_gravity)
 
 VIEW_HZ = 20
 FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
 TURNS = {"left": {"left"}, "straight": set(), "right": {"right"}}
+WALK = {"stop": set(), "walk": {"w"}}  # the Walk buttons: as holding w (or not)
+BAR_GREEN, BAR_TRACK = "#2e9e44", "rgba(128,128,128,0.25)"
 GHOST_RGB, GHOST_OPACITY = (60, 140, 255), 0.35
 ARROW_RGB, ARROW_LENGTH = (255, 110, 0), 0.5  # m
 ARROW_AHEAD = 0.3  # m in front of the pelvis (its x axis): a point under it hides between the legs
@@ -103,6 +109,7 @@ class Viewer:
         self._mode: str | None = None
         self._presses: list[str] = []
         self._turn = "straight"
+        self._walk = "stop"
         self._stop = threading.Event()
 
         self.server = viser.ViserServer(port=port, label="gait-robot")
@@ -116,6 +123,11 @@ class Viewer:
             "/gravity", points=np.array([[[0, 0, 0], [0, 0, -ARROW_LENGTH]]]),
             colors=ARROW_RGB, shaft_radius=0.02, head_radius=0.05, head_length=0.12,
             visible=False)
+        self.keys = None  # browser_keys.KeyServer: this page's keys, while ticked
+        try:
+            self.keys = KeyServer(port + 1)
+        except OSError as e:
+            print(f"viewer: no browser keys (port {port + 1}: {e})\r")
         self._gui(remote)
         threading.Thread(target=self._draw_loop, daemon=True).start()
         for host in hosts or ["localhost"]:
@@ -153,7 +165,7 @@ class Viewer:
                 node.visible = visible
 
     def _draw_loop(self) -> None:
-        shown = None
+        shown = shown_bar = None
         while not self._stop.is_set():
             with self._lock:
                 snap = self._snap
@@ -170,6 +182,9 @@ class Viewer:
                         self._arrow.position, self._arrow.wxyz = pos, wxyz
                         if not self._arrow.visible:
                             self._arrow.visible = True
+                    bar = self.speed_html(snap)
+                    if bar != shown_bar:
+                        self.speed_bar.content = shown_bar = bar
                     text = self.report(snap)
                     if text != shown:
                         self.panel.content = shown = text
@@ -235,6 +250,25 @@ class Viewer:
         rows.append((2, "guard tripped", snap["tripped"]) if snap["tripped"] else
                     (0, "guard tripped", "—"))
         return rows
+
+    @staticmethod
+    def speed_html(snap: dict | None) -> str:
+        """The speed bar: green to the commanded speed, a dark tick at the set speed (q / e),
+        full width the top speed."""
+        if snap is None or snap.get("max_speed") is None:
+            v = setp = 0.0
+            top = 1.0
+        else:
+            v, setp, top = float(snap["twist"][0]), snap["set_speed"], snap["max_speed"]
+        frac = lambda x: f"{100.0 * min(max(x / top, 0.0), 1.0):.1f}%"
+        bar = (f"<div style='position:relative;height:16px;border-radius:4px;"
+               f"background:{BAR_TRACK};overflow:hidden'>"
+               f"<div style='height:100%;width:{frac(v)};background:{BAR_GREEN}'></div>"
+               f"<div style='position:absolute;top:0;bottom:0;left:{frac(setp)};width:2px;"
+               f"margin-left:-1px;background:currentColor;opacity:0.7'></div></div>")
+        text = (f"<div style='{CELL}'><b style='color:{BAR_GREEN}'>{v:.2f} m/s</b>"
+                f" · set {setp:.2f} · max {top:.2f}</div>")
+        return f"<div style='{FONT}'>{text}{bar}</div>"
 
     def report(self, snap: dict) -> str:
         """The status panel (HTML): fixed layout, fixed rows, no wrapping."""
@@ -306,11 +340,16 @@ class Viewer:
                 b = gui.add_button(label, color="red" if mode == "damp" else None)
                 b.on_click(lambda _, mode=mode: self._set(mode=mode))
         with gui.add_folder("Command" + (" (the remote's sticks win)" if remote else "")):
-            speed = gui.add_button_group("Speed", ("-", "stop", "+"))
-            speed.on_click(lambda e: self._set(press={"-": "down", "stop": "space",
-                                                      "+": "up"}[e.target.value]))
+            self.speed_bar = gui.add_html(self.speed_html(None))
+            walk = gui.add_button_group("Walk (w)", tuple(WALK))
+            walk.on_click(lambda e: self._set(walk=e.target.value))
+            speed = gui.add_button_group("Set speed (q / e)", ("-", "0", "+"))
+            speed.on_click(lambda e: self._set(press={"-": "q", "0": "space",
+                                                      "+": "e"}[e.target.value]))
             turn = gui.add_button_group("Turn", tuple(TURNS))
             turn.on_click(lambda e: self._set(turn=e.target.value))
+            if self.keys is not None:
+                add_teleop(self.server, self.keys.port)
         self.show_ghost = gui.add_checkbox("Show the policy's target (blue)", initial_value=False)
         with gui.add_folder("Status"):
             self.panel = gui.add_html(f"<div style='{FONT}'>waiting for the robot</div>")
@@ -319,7 +358,7 @@ class Viewer:
         with gui.add_folder("Joints: action · speed", expand_by_default=False):
             self.joint_panel = gui.add_html("")
 
-    def _set(self, mode=None, press=None, turn=None) -> None:
+    def _set(self, mode=None, press=None, turn=None, walk=None) -> None:
         with self._lock:
             if mode:
                 self._mode = mode
@@ -327,6 +366,8 @@ class Viewer:
                 self._presses.append(press)
             if turn:
                 self._turn = turn
+            if walk:
+                self._walk = walk
 
     # -- the control loop's side -------------------------------------------------------------
     def show(self, snap: dict) -> None:
@@ -337,11 +378,23 @@ class Viewer:
         with self._lock:
             mode, self._mode = self._mode, None
             presses, self._presses = self._presses, []
-            held = set(TURNS[self._turn])
-        return mode, Input(presses=presses, held=held), "viewer"
+            held = set(TURNS[self._turn]) | WALK[self._walk]
+        src = "viewer"
+        if self.keys is not None:
+            keys, down = self.keys.take()
+            held |= down
+            for k in keys:
+                if k in KEY_MODES:
+                    if mode is None or KEY_MODES[k] == "damp":
+                        mode, src = KEY_MODES[k], f"browser:{k}"
+                else:
+                    presses.append(k)
+        return mode, Input(presses=presses, held=held), src
 
     def close(self) -> None:
         self._stop.set()
+        if self.keys is not None:
+            self.keys.close()
         self.server.stop()
 
 
@@ -365,6 +418,14 @@ def local_ips() -> list[str]:
     return out
 
 
+def _speeds(policy) -> dict:
+    """The twist command's set speed and top speed (None without one)."""
+    tw = next((t for t in getattr(policy, "terms", {}).values()
+               if isinstance(t, TwistCommand)), None)
+    return {"set_speed": None if tw is None else tw.speed,
+            "max_speed": None if tw is None else tw.max_speed}
+
+
 def snapshot(s, ctl) -> dict:
     """What the viewer needs from one control step (copies: the loop goes on)."""
     return {"joint_pos": np.array(s.joint_pos, float), "quat": np.array(s.quat, float),
@@ -377,5 +438,6 @@ def snapshot(s, ctl) -> dict:
             "refuse": None if ctl.mode == "policy" else ctl.refuse_policy(s),
             "tripped": ctl.tripped,
             "perf": dict(ctl.perf.report),
-            "twist": np.array(ctl.policy.twist, float), "late": ctl.overruns,
+            "twist": np.array(ctl.policy.twist, float),
+            **_speeds(ctl.policy), "late": ctl.overruns,
             "stale": ctl.stale}

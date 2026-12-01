@@ -9,7 +9,8 @@ Every control step (50 Hz):
     backend.send(target, kp, kd)              the motors' PD does the rest
 
 Modes (Controller): "damp" (no stiffness, damping only: the robot sags; the start and the
-safe stop), "init" (moves from the current pose to the default pose in INIT_SECONDS) and
+safe stop), "init" (to the default pose over INIT_STEPS, as ~/sim2real's tracking.py "i":
+each step from the pose measured then, q + (default - q) * progress) and
 "policy" (entering it resets the observation history, as at an episode start in training,
 then ramps for RAMP_STEPS from the command being held to the policy's -- targets and gains
 -- with the speed command held at 0, as ~/sim2real's tracking.py "m"; then it walks).
@@ -39,7 +40,7 @@ from typing import Protocol
 
 import numpy as np
 
-INIT_SECONDS = 10.0  # "init": current pose -> default pose (as ~/sim2real, proven on G1s)
+INIT_STEPS = 100  # "init": progress 0 -> 1 over 2 s, then holds (tracking.py's "i")
 RAMP_STEPS = 100  # "policy": held command -> the policy's, over 2 s (tracking.py's "m")
 # The guard: joint speeds only -> "damp". Normal walking and stopping (sim, ~400 s): up to
 # 7.9 rad/s. Lifted or dropped mid-policy the flailing builds over ~0.4 s to 11-23 rad/s
@@ -149,17 +150,17 @@ class ActionHistory(_History):
 
 class TwistCommand:
     """(forward speed, 0, yaw rate), clamped to the trained range.
-    Keys: up / w and down / s step the speed by SPEED_STEP (kept, like cruise control),
-    space stops, left / a and right / d turn while held. A joystick: left stick forward is
-    the speed (proportional), right stick sideways turns."""
+    Keys: e / up and q / down step the set speed by SPEED_STEP (kept, also across mode
+    changes); w held walks at it, released stops; space sets it to 0; left / a and right / d
+    turn while held. A joystick: left stick forward is the speed (proportional), right stick
+    sideways turns."""
 
     def __init__(self, max_speed, max_turn, **_):
         self.max_speed, self.max_turn = float(max_speed), float(max_turn)
         self.speed = 0.0
         self.cmd = np.zeros(3)
 
-    def reset(self, s, policy):
-        self.speed = 0.0
+    def reset(self, s, policy):  # the set speed is kept: nothing moves until w is held
         self.cmd[:] = 0.0
 
     def update(self, s, inp: Input, policy):
@@ -168,15 +169,15 @@ class TwistCommand:
             v, w = max(dz(inp.stick[0]), 0.0) * self.max_speed, -dz(inp.stick[1]) * self.max_turn
         else:
             for k in inp.presses:
-                if k in ("up", "w"):
+                if k in ("up", "e"):
                     self.speed += SPEED_STEP
-                elif k in ("down", "s"):
+                elif k in ("down", "q"):
                     self.speed -= SPEED_STEP
                 elif k == "space":
                     self.speed = 0.0
             self.speed = min(max(round(self.speed, 6), 0.0), self.max_speed)
             turn = (bool({"left", "a"} & inp.held)) - (bool({"right", "d"} & inp.held))
-            v, w = self.speed, turn * self.max_turn
+            v, w = self.speed * ("w" in inp.held), turn * self.max_turn
         self.cmd[:] = (min(max(v, 0.0), self.max_speed), 0.0,
                        min(max(w, -self.max_turn), self.max_turn))
         policy.twist = self.cmd.copy()
@@ -341,8 +342,7 @@ class Controller:
         self.policy = policy
         self.preview = preview
         self.mode = "damp"
-        self.init_from: np.ndarray | None = None
-        self.init_t = 0.0
+        self.init_count = 0
         self.ramp = 0
         self.ramp_from: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
         self.sent: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
@@ -361,7 +361,7 @@ class Controller:
             raise ValueError(mode)
         self.ramp = 0
         if mode == "init":
-            self.init_from, self.init_t = np.array(s.joint_pos, float), 0.0
+            self.init_count = 0
         self._hist = []
         if mode == "policy":
             self.tripped = None
@@ -437,9 +437,13 @@ class Controller:
         if self.preview:
             self._preview(s)
         if self.mode == "init":
-            self.init_t = min(self.init_t + p.dt, INIT_SECONDS)
-            a = self.init_t / INIT_SECONDS
-            q = (1 - a) * self.init_from + a * p.default_pos
+            # tracking.py's get_init_target: from the measured pose, not the start pose --
+            # a target that never trails far behind a sagging joint, and reaches the
+            # default pose itself once progress is 1
+            a = min(self.init_count, INIT_STEPS) / INIT_STEPS
+            self.init_count += 1
+            q = np.asarray(s.joint_pos, float)
+            q = q + (p.default_pos - q) * a
             return np.clip(q, p.q_min, p.q_max), p.kp, p.kd
         return np.array(s.joint_pos, float), np.zeros_like(p.kp), p.kd  # damp
 
@@ -449,7 +453,7 @@ MODE_MESSAGES = {
     "damp": "Control mode set to damp via {src}",
     "policy": f"Ramping current pose -> policy over {RAMP_STEPS * 0.02:.0f} s via {{src}}",
 }
-RAMP_DONE = "Ramp done: policy in control, w / up to walk"
+RAMP_DONE = "Ramp done: policy in control, hold w to walk (q / e: speed)"
 WATCHDOG_SECONDS = 0.1  # a control step taking longer than this: damping, from a thread
 
 
@@ -499,7 +503,7 @@ def run(backend: Backend, ctl: Controller, events, until: float, on_step=None,
     is called after each step. Late steps are counted in ctl.overruns.
 
     Stops, whatever the policy is doing: "init" and "damp" act on the next step ("init"
-    always restarts its 10 s blend from the pose measured then); no fresh state
+    always restarts its 2 s blend from the pose measured then); no fresh state
     (backend.read() is None) after the first one: "damp" on the last known state
     (ctl.stale counts those steps); the loop itself stalled: the watchdog damps."""
     dt = ctl.policy.dt

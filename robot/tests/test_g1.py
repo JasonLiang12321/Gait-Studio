@@ -205,3 +205,62 @@ def test_keyboard_reads_every_key_in_a_chunk():
 
     assert Keyboard.keys("wwwwww") == ["w"] * 6
     assert Keyboard.keys("\x1b[A\x1b[Bx \x1b[D]") == ["up", "down", "x", "space", "left", "]"]
+
+
+def test_keyboard_walk_latches_through_turns(monkeypatch):
+    """The terminal repeats only the newest key: w then a reads as a alone. w stays held
+    while a repeats after it, and lets go with a."""
+    from gait_robot import robot as rmod
+
+    k = rmod.Keyboard(listen=False)
+    now = [0.0]
+    monkeypatch.setattr(rmod.time, "monotonic", lambda: now[0])
+    for i in range(30):  # hold w: auto-repeat
+        now[0] = 0.5 + 0.033 * i
+        k.press("w")
+    assert "w" in k(0)[1].held
+    for i in range(30):  # then a (w still down, no longer repeating)
+        now[0] = 1.5 + 0.033 * i
+        k.press("a")
+        assert {"w", "a"} <= k(0)[1].held
+    now[0] = 3.0  # a let go
+    assert k(0)[1].held == set()
+    k.press("a"); now[0] = 3.05  # a alone: no walk
+    assert k(0)[1].held == {"a"}
+
+
+def test_browser_keys_over_http():
+    """The page's requests reach take(): held keys per tab, expiring; presses once."""
+    import json
+    import socket
+    import time
+    import urllib.request
+
+    from gait_robot import browser_keys as bk
+
+    with socket.socket() as sock:  # a free port
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    ks = bk.KeyServer(port, host="127.0.0.1")
+    get = lambda q: json.loads(urllib.request.urlopen(
+        f"http://127.0.0.1:{port}/keys?{q}", timeout=2).read())
+    try:
+        assert get("id=t1&held=w,a,x&press=e,e,rm") == {"ok": True}  # x, rm: not keys
+        get("id=t2&held=d&press=o")
+        presses, held = ks.take()
+        assert presses == ["e", "e", "o"] and held == {"w", "a", "d"}
+        assert ks.take()[0] == []  # presses once
+        later = time.monotonic() + bk.KEY_TIMEOUT + 0.1
+        assert ks.take(now=later) == ([], set())  # tabs not heard from: nothing held
+    finally:
+        ks.close()
+
+
+def test_page_script_names_the_port():
+    from gait_robot.browser_keys import page_script
+
+    from gait_robot.browser_keys import toggle_script
+
+    js = page_script(8092)
+    assert ':8092/keys' in js and '"KeyW": "w"' in js and "stopImmediatePropagation" in js
+    assert "__gaitKeysSet" in js and toggle_script(True).endswith("(true);")
