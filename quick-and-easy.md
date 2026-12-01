@@ -149,7 +149,7 @@ things to know:
 **On the Jetson:**
 
 ```bash
-cd ~/custom_walk/robot
+cd ~/Gait-Studio/robot
 uv run --extra g1 gait-robot ../deploy/exaggerated_walk --robot g1
 uv run --extra g1 gait-robot ../deploy/exaggerated_walk --robot g1 --remote --record run.npz   # Unitree remote, record every step
 ```
