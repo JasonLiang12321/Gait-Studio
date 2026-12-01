@@ -6,13 +6,15 @@
     sim_ctl    anyone -> sim: JSON {"band": bool, "length": m, "reset": bool} (the gantry and
                reset buttons, for scripted runs)
 
-The simulator binds all three; the policy side connects. float64 arrays, newest only
+The simulator binds all three; the policy side connects. GAIT_LINK_PORT=<base> moves the
+three ports to base, base+1, base+2 (a second sim + controller pair beside a running one). float64 arrays, newest only
 (CONFLATE): a late reader gets the latest state, never a backlog.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import time
 
 import numpy as np
@@ -21,7 +23,8 @@ import zmq
 from gait_robot.runtime import RobotState
 
 HOST = "127.0.0.1"
-PORTS = {"low_state": 5690, "low_cmd": 5691, "sim_ctl": 5692}  # (~/sim2real uses 5590/5591)
+PORT_BASE = 5690  # (~/sim2real uses 5590/5591)
+PORTS = {"low_state": 0, "low_cmd": 1, "sim_ctl": 2}  # offsets from the base
 STALE_SECONDS = 0.05  # the sim publishes at 500 Hz; older than this: no fresh state
 
 
@@ -43,7 +46,8 @@ def _pub(ctx, addr: str, bind: bool) -> zmq.Socket:
 
 
 def addr(name: str, host: str = HOST) -> str:
-    return f"tcp://{host}:{PORTS[name]}"
+    base = int(os.environ.get("GAIT_LINK_PORT", PORT_BASE))
+    return f"tcp://{host}:{base + PORTS[name]}"
 
 
 def recv_latest(sock: zmq.Socket) -> bytes | None:

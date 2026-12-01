@@ -10,6 +10,11 @@ dependencies = [
     "onnxruntime",
     "pyyaml",
     "pyzmq>=27.3.0",
+    # gait-robot's viewer: the robot as the policy measures it, in the browser. MuJoCo at
+    # the training pin (robot.mjb is version-specific) for its kinematics; plain viser, as
+    # mjviser needs Python >= 3.11
+    "mujoco==3.11.0",
+    "viser>=1.1.1",
 ]
 
 [project.optional-dependencies]

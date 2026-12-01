@@ -16,7 +16,11 @@ The motors start damping (no stiffness); the robot hangs on the gantry.
     a / d    turn left / right while held
     space    speed 0                                B
 
-Speed and turn changes print here as they happen, the full status every 5 s.
+The viewer (http://localhost:8091, --no-viewer to skip; viewer.py) draws the robot from
+what the policy receives (encoders, IMU), a blue ghost of the pose the policy commands --
+previewed while hanging in damp / init, nothing sent -- and green / orange / red checks of
+its inputs and outputs. It has the same controls. Speed and turn changes print here as they
+happen, the full status every 5 s.
 
 Lower the robot onto its feet before "policy" (sim: gait-robot-sim's viewer, Elastic Band >
 Length, then untick Enabled once it stands). --record saves every step.
@@ -36,6 +40,7 @@ from gait_robot.runtime import Controller, DeployPolicy, Input, run
 
 BUTTON_MODES = {"A": "init", "R1": "policy", "R2": "damp"}
 KEY_MODES = {"i": "init", "m": "policy", "o": "damp"}  # ~/sim2real's, m as tracking.py
+VIEWER_PORT = 8091  # (gait-robot-sim's viewer is on 8090)
 
 
 class Remote:
@@ -156,6 +161,28 @@ class Keyboard:
             termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._saved)
 
 
+class Events:
+    """Several event sources (the keyboard or the remote, the viewer) as one: a damp from
+    any of them wins, otherwise the first mode asked; presses and held keys add up; the
+    remote's sticks pass through unless a key or button is in use."""
+
+    def __init__(self, *sources):
+        self.sources = [s for s in sources if s is not None]
+
+    def __call__(self, t: float):
+        mode, src, presses, held, stick = None, "", [], set(), None
+        for source in self.sources:
+            m, inp, *name = source(t)
+            if m is not None and (mode is None or m == "damp"):
+                mode, src = m, name[0] if name else ""
+            presses += inp.presses
+            held |= inp.held
+            stick = inp.stick if inp.stick is not None else stick
+        if stick is not None and (presses or held):
+            stick = None
+        return mode, Input(presses=presses, held=held, stick=stick), src
+
+
 def status(ctl: Controller) -> str:
     mode = "policy (ramping)" if ctl.mode == "policy" and ctl.ramp > 0 else ctl.mode
     v, w = ctl.policy.twist[0], ctl.policy.twist[2]
@@ -175,10 +202,13 @@ def main() -> None:
     ap.add_argument("--domain-id", type=int, default=0)
     ap.add_argument("--sim-host", default="127.0.0.1", help="sim: where gait-robot-sim runs")
     ap.add_argument("--record", type=Path, help="save every step to this .npz")
+    ap.add_argument("--viewer-port", type=int, default=VIEWER_PORT)
+    ap.add_argument("--no-viewer", action="store_true",
+                    help="no viewer (and no policy preview in damp / init)")
     a = ap.parse_args()
 
     pol = DeployPolicy(a.export_dir)
-    ctl = Controller(pol)
+    ctl = Controller(pol, preview=not a.no_viewer)
     if a.robot == "g1":
         from gait_robot.g1 import G1Backend
         backend = G1Backend(pol.joint_names, a.interface, a.domain_id)
@@ -187,7 +217,15 @@ def main() -> None:
             ap.error("--remote needs the real G1 (--robot g1)")
         from gait_robot.link import SimBackend
         backend = SimBackend(pol.joint_names, a.sim_host)
-    events = Remote(backend) if a.remote else Keyboard()
+    viewer = None
+    if not a.no_viewer:
+        from gait_robot.viewer import Viewer, local_ips, snapshot
+        hosts = None
+        if a.robot == "g1":  # on the robot: its own addresses, to open from the laptop
+            hosts = [ip for _, ip in local_ips()] or None
+        viewer = Viewer(a.export_dir, pol, a.viewer_port, remote=a.remote, hosts=hosts)
+    inputs = Remote(backend) if a.remote else Keyboard()
+    events = Events(inputs, viewer)
     rec: list[tuple] = []
     last_print = [0.0]
     shown = [(0.0, 0.0), -1.0]  # the command last printed, when
@@ -196,6 +234,8 @@ def main() -> None:
         if a.record:
             rec.append((time.time(), c.mode, s.joint_pos.copy(), s.joint_vel.copy(),
                         s.quat.copy(), s.gyro.copy(), pol.twist.copy(), c.action.copy()))
+        if viewer is not None:
+            viewer.show(snapshot(s, c))
         cmd = (round(float(pol.twist[0]), 2), round(float(pol.twist[2]), 2))
         if cmd != shown[0] and t - shown[1] >= 0.1:  # changes, at most 10 a second
             shown[:] = [cmd, t]
@@ -217,8 +257,10 @@ def main() -> None:
         if s_last[0] is not None:  # leave the motors damping
             backend.send(s_last[0].joint_pos, np.zeros_like(pol.kp), pol.kd)
         backend.close()
-        if isinstance(events, Keyboard):
-            events.close()
+        if isinstance(inputs, Keyboard):
+            inputs.close()
+        if viewer is not None:
+            viewer.close()
         print("motors damping; exit")
         if a.record and rec:
             t, mode, q, dq, quat, gyro, cmd, act = zip(*rec)

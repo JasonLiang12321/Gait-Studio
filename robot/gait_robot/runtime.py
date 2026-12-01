@@ -41,6 +41,12 @@ import numpy as np
 
 INIT_SECONDS = 10.0  # "init": current pose -> default pose (as ~/sim2real, proven on G1s)
 RAMP_STEPS = 100  # "policy": held command -> the policy's, over 2 s (tracking.py's "m")
+# The guard: joint speeds only -> "damp". Normal walking and stopping (sim, ~400 s): up to
+# 7.9 rad/s. Lifted or dropped mid-policy the flailing builds over ~0.4 s to 11-23 rad/s
+# (tripped at +0.46 / +0.54 s); on a fallen robot 37-41 rad/s.
+GUARD_WINDOW = 10  # steps (0.2 s)
+GUARD_SPEED, GUARD_SPEED_N = 12.0, 2  # rad/s, any joint, in this many of the last GUARD_WINDOW
+ENTRY_TILT_DEG = 30.0  # "policy" refused while tilted more than this (fallen)
 SPEED_STEP = 0.05  # m/s per speed key press
 STICK_DEADZONE = 0.1
 
@@ -74,6 +80,12 @@ def projected_gravity(quat: np.ndarray) -> np.ndarray:
 
 
 # -- observation terms -----------------------------------------------------------------------
+
+def tilt_deg(quat: np.ndarray) -> float:
+    """The pelvis's tilt from upright (degrees), from its quaternion."""
+    gz = projected_gravity(np.asarray(quat, dtype=np.float64))[2]
+    return math.degrees(math.acos(max(-1.0, min(1.0, -gz))))
+
 
 class _History:
     """A history of one measurement: index 0 is now; reset fills it with the current value."""
@@ -267,10 +279,16 @@ class DeployPolicy:
 
 class Controller:
     """damp / init / policy around a DeployPolicy. Starts in "damp". Entering "policy"
-    ramps first (self.ramp counts RAMP_STEPS down to 0)."""
+    ramps first (self.ramp counts RAMP_STEPS down to 0).
 
-    def __init__(self, policy: DeployPolicy):
+    preview: in damp and init the policy runs too, on the same measurements, but nothing
+    it says is sent -- self.policy_q is the pose it would command (the viewer's ghost), to
+    check it before handing it the robot. In policy mode policy_q is its actual target
+    (before the ramp's blend)."""
+
+    def __init__(self, policy: DeployPolicy, preview: bool = False):
         self.policy = policy
+        self.preview = preview
         self.mode = "damp"
         self.init_from: np.ndarray | None = None
         self.init_t = 0.0
@@ -279,6 +297,12 @@ class Controller:
         self.sent: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
         self.obs: dict[str, np.ndarray] = {}
         self.action = np.zeros(policy.num_actions)
+        self.policy_q: np.ndarray | None = None
+        self._preview_fresh = True
+        self.overruns = self.stale = 0
+        self._hist: list[bool] = []  # joint speed over GUARD_SPEED, the last steps
+        self.tripped: str | None = None  # the guard's last reason (for the log / viewer)
+        self.trip_new = False  # tripped on the last step
 
     def set_mode(self, mode: str, s: RobotState) -> None:
         if mode not in ("damp", "init", "policy"):
@@ -286,16 +310,59 @@ class Controller:
         self.ramp = 0
         if mode == "init":
             self.init_from, self.init_t = np.array(s.joint_pos, float), 0.0
+        self._hist = []
         if mode == "policy":
+            self.tripped = None
             self.policy.reset(s)
             p = self.policy
             self.ramp_from = self.sent or (np.array(s.joint_pos, float), 0 * p.kp, p.kd)
             self.ramp = RAMP_STEPS
+        else:
+            self._preview_fresh = True  # the preview starts over, as an episode would
         self.mode = mode
 
     def step(self, s: RobotState, inp: Input) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        self.sent = out = self._target(s, inp)
+        self.trip_new = False
+        out = self._target(s, inp)
+        if self.mode == "policy":
+            why = self._guard(s)
+            if why:  # this step's command is not sent: damping instead
+                self.tripped, self.trip_new = why, True
+                self.set_mode("damp", s)
+                out = self._target(s, Input())
+        self.sent = out
         return out
+
+    def _guard(self, s: RobotState) -> str | None:
+        v = np.abs(s.joint_vel)
+        self._hist = [*self._hist[-(GUARD_WINDOW - 1):], bool(v.max() > GUARD_SPEED)]
+        if sum(self._hist) >= GUARD_SPEED_N:
+            return (f"joint speed {v.max():.1f} rad/s ({self.policy.joint_names[int(v.argmax())]}"
+                    f"): > {GUARD_SPEED:g} in {GUARD_SPEED_N} of the last {GUARD_WINDOW} steps")
+        return None
+
+    def refuse_policy(self, s: RobotState) -> str | None:
+        """Why "policy" must not start now, or None."""
+        tilt = tilt_deg(s.quat)
+        if tilt > ENTRY_TILT_DEG:
+            return f"tilted {tilt:.0f}° (> {ENTRY_TILT_DEG:g}°): fallen?"
+        return None
+
+    def _preview(self, s: RobotState) -> None:
+        """The policy on the current measurements, speed 0; never sent. A failure here only
+        stops the preview."""
+        p = self.policy
+        try:
+            if self._preview_fresh:
+                p.reset(s)
+                self._preview_fresh = False
+            self.obs = p.observe(s, Input())
+            self.action = p.act(self.obs)
+            self.policy_q = p.target(self.action)
+        except Exception as e:  # noqa: BLE001 -- the robot's own mode must go on
+            self.preview = False
+            self.policy_q = None
+            print(f"policy preview stopped: {e!r}\r")
 
     def _target(self, s: RobotState, inp: Input):
         p = self.policy
@@ -303,13 +370,16 @@ class Controller:
             ramping = self.ramp > 0
             self.obs = p.observe(s, Input() if ramping else inp)  # speed 0 while ramping
             self.action = p.act(self.obs)
-            q, kp, kd = p.target(self.action), p.kp, p.kd
+            self.policy_q = q = p.target(self.action)
+            kp, kd = p.kp, p.kd
             if ramping:
                 a = 1.0 - self.ramp / RAMP_STEPS  # 0 on the first step, as tracking.py
                 q0, kp0, kd0 = self.ramp_from
                 q, kp, kd = (q0 + a * (q - q0), kp0 + a * (kp - kp0), kd0 + a * (kd - kd0))
                 self.ramp -= 1
             return q, kp, kd
+        if self.preview:
+            self._preview(s)
         if self.mode == "init":
             self.init_t = min(self.init_t + p.dt, INIT_SECONDS)
             a = self.init_t / INIT_SECONDS
@@ -324,44 +394,106 @@ MODE_MESSAGES = {
     "policy": f"Ramping current pose -> policy over {RAMP_STEPS * 0.02:.0f} s via {{src}}",
 }
 RAMP_DONE = "Ramp done: policy in control, w / up to walk"
+WATCHDOG_SECONDS = 0.1  # a control step taking longer than this: damping, from a thread
+
+
+class _Watchdog:
+    """If the control loop stops stepping (a hung inference, a stuck read) for
+    WATCHDOG_SECONDS while not damping, this thread sends damping itself, every control
+    period, and trips: the loop goes to damp as soon as it runs again."""
+
+    def __init__(self, backend: Backend, ctl: Controller, limit: float, log):
+        import threading
+
+        self.backend, self.ctl, self.limit, self.log = backend, ctl, limit, log
+        self.lock = threading.Lock()  # one send at a time (the loop's or this thread's)
+        self.beat_t = time.monotonic()
+        self.tripped = False
+        self._stop = threading.Event()
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def beat(self) -> None:
+        self.beat_t = time.monotonic()
+
+    def send(self, q, kp, kd) -> None:
+        with self.lock:
+            self.backend.send(q, kp, kd)
+
+    def _watch(self) -> None:
+        ctl = self.ctl
+        while not self._stop.wait(ctl.policy.dt / 2):
+            late = time.monotonic() - self.beat_t
+            if late < self.limit or ctl.sent is None:
+                continue
+            if not self.tripped and ctl.mode != "damp":
+                self.tripped = True
+                self.log(f"control loop stalled {late:.2f} s -> damp (watchdog)")
+            if self.tripped:
+                q = ctl.sent[0]
+                self.send(q, np.zeros_like(ctl.policy.kp), ctl.policy.kd)
+
+    def stop(self) -> None:
+        self._stop.set()
 
 
 def run(backend: Backend, ctl: Controller, events, until: float, on_step=None,
-        log=print, sleep=time.sleep) -> None:
+        log=print, sleep=time.sleep, watchdog: float | None = WATCHDOG_SECONDS) -> None:
     """The fixed-rate loop. `events(t)` returns (mode or None, Input[, source]) for time t
-    (s since the start; the source names who asked, for the log); `on_step(t, state, ctl)` is called after each step. Late steps are counted in
-    ctl.overruns. No fresh state (backend.read() is None) after the first one: the robot
-    is switched to "damp" on its last known state (ctl.stale counts those steps)."""
+    (s since the start; the source names who asked, for the log); `on_step(t, state, ctl)`
+    is called after each step. Late steps are counted in ctl.overruns.
+
+    Stops, whatever the policy is doing: "init" and "damp" act on the next step ("init"
+    always restarts its 10 s blend from the pose measured then); no fresh state
+    (backend.read() is None) after the first one: "damp" on the last known state
+    (ctl.stale counts those steps); the loop itself stalled: the watchdog damps."""
     dt = ctl.policy.dt
     t0 = time.perf_counter()
     k = 0
     ctl.overruns = ctl.stale = 0
     s = None
-    while k * dt < until:
-        t = k * dt
-        fresh = backend.read()
-        if fresh is None and s is not None:
-            ctl.stale += 1
-            if ctl.mode != "damp":
-                log(f"t={t:.2f}s: no fresh robot state -> damp")
-                ctl.set_mode("damp", s)
-        if fresh is not None:
-            s = fresh
-            mode, inp, *src = events(t)
-            if mode is not None and mode != ctl.mode:
-                ctl.set_mode(mode, s)
-                log(f"t={t:.2f}s: " + MODE_MESSAGES[mode].format(src=src[0] if src else "?"))
-        if s is not None:
-            ramping = ctl.ramp > 0
-            q, kp, kd = ctl.step(s, inp if fresh is not None else Input())
-            if ramping and ctl.ramp == 0 and ctl.mode == "policy":
-                log(f"t={t:.2f}s: {RAMP_DONE}")
-            backend.send(q, kp, kd)
-            if on_step is not None:
-                on_step(t, s, ctl)
-        k += 1
-        wait = t0 + k * dt - time.perf_counter()
-        if wait > 0:
-            sleep(wait)
-        else:
-            ctl.overruns += 1
+    wd = _Watchdog(backend, ctl, watchdog, log) if watchdog else None
+    send = wd.send if wd else backend.send
+    try:
+        while k * dt < until:
+            t = k * dt
+            if wd:
+                wd.beat()
+            fresh = backend.read()
+            if fresh is None and s is not None:
+                ctl.stale += 1
+                if ctl.mode != "damp":
+                    log(f"t={t:.2f}s: no fresh robot state -> damp")
+                    ctl.set_mode("damp", s)
+            if fresh is not None:
+                s = fresh
+                mode, inp, *src = events(t)
+                if mode is not None and (mode != ctl.mode or mode == "init"):
+                    why = ctl.refuse_policy(s) if mode == "policy" else None
+                    if why:
+                        log(f"t={t:.2f}s: policy refused: {why}")
+                    else:
+                        ctl.set_mode(mode, s)
+                        log(f"t={t:.2f}s: " + MODE_MESSAGES[mode].format(src=src[0] if src else "?"))
+            if s is not None:
+                ramping = ctl.ramp > 0
+                q, kp, kd = ctl.step(s, inp if fresh is not None else Input())
+                if wd and wd.tripped:  # stalled meanwhile: damp, not the stale step's command
+                    wd.tripped = False
+                    ctl.set_mode("damp", s)
+                    q, kp, kd = ctl.step(s, Input())
+                elif ctl.trip_new:
+                    log(f"t={t:.2f}s: GUARD -> damp: {ctl.tripped}")
+                elif ramping and ctl.ramp == 0 and ctl.mode == "policy":
+                    log(f"t={t:.2f}s: {RAMP_DONE}")
+                send(q, kp, kd)
+                if on_step is not None:
+                    on_step(t, s, ctl)
+            k += 1
+            wait = t0 + k * dt - time.perf_counter()
+            if wait > 0:
+                sleep(wait)
+            else:
+                ctl.overruns += 1
+    finally:
+        if wd:
+            wd.stop()
