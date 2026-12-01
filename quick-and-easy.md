@@ -163,13 +163,33 @@ At startup it releases Unitree's own motion controller, then the motors sit in *
 
 | Keyboard (this terminal) | Remote (`--remote`) | Does |
 |---|---|---|
-| `i` | A | **init**: move to the default pose over 10 s. Pressing it again restarts the blend from the current pose. |
+| `i` | A | **init**: move to the default pose over 2 s, as ~/sim2real tracking.py: each step the target is `q + (default − q) × progress` from the pose measured then, progress 0 → 1, then it holds the default pose. Pressing it again restarts from the current pose. |
 | `m` | R1 | **policy**: ramp from the held command to the policy's over 2 s (speed held at 0), then walk |
 | `o` | R2 (beats any other button) | **damp**: no stiffness, the robot sags. This is the stop. |
-| `w` / ↑, `s` / ↓ | left stick forward | speed ± 0.05 m/s per press, 0 to 0.853 m/s |
+| `w` (held) | left stick forward | walk at the set speed; let go to stop |
+| `e` / ↑, `q` / ↓ | | set speed ± 0.05 m/s per press, 0 to 0.853 m/s (kept) |
 | `a` / ←, `d` / → (held) | right stick sideways | turn ± 0.5 rad/s |
-| space | B | speed 0 |
-| Ctrl-C | | quit, leaving the motors at **zero**: no stiffness, no damping (limp) |
+| space | B | set speed 0 |
+| Ctrl-C | | quit: the motors get zero (limp) for 0.3 s; once commands stop, the G1 damps them itself |
+
+A terminal repeats only the newest key held: `w` then `a` keeps walking while turning, but
+letting go of `a` with `w` still down stops the robot (press `w` again). The viewer has the
+same controls (Walk stop / walk, Set speed − 0 +) and a green speed bar: the commanded
+speed, a tick at the set speed, full width the top speed.
+
+**Keys in the browser** (no terminal limit: hold `w` and `a`, let go of either): tick
+*Keyboard teleop in the browser* in the viewer, click the 3D view, then use the same keys,
+`i` / `m` / `o` included. A badge bottom left shows "keys -> robot" (red: the robot's key
+port is unreachable). The keys go to the robot on the viewer's port + 1 (8092): on the
+robot, both 8091 and 8092 must be reachable from the laptop (through an SSH tunnel, forward
+both). Switching tabs or windows lets go of all keys; a tab not heard from for 0.5 s (closed,
+Wi-Fi lost) holds nothing, so the robot stops. While ticked, WASD / QE no longer move the
+camera (drag with the mouse).
+
+In sim, the gait-robot-sim window has the same checkbox (*Teleop (gait-robot)*): tick it
+there to drive from the sim's view instead. Its keys go to gait-robot on 8092 (another
+`--viewer-port`: start the sim with `--keys-port <that + 1>`). Ticked, the box stays ticked
+for every tab of that window, also ones opened later.
 
 **Session order:**
 1. `i` while hanging.
@@ -178,7 +198,7 @@ At startup it releases Unitree's own motion controller, then the motors sit in *
    down, and the checks are green.
 4. `m`, and wait for "Ramp done".
 5. Release the band.
-6. `w` to walk.
+6. `e` to set a speed (the tick on the viewer's speed bar), then hold `w` to walk.
 
 **Stopping:**
 - `i` and `o` act on the next step, whatever the policy is doing.
@@ -232,7 +252,7 @@ backend.read() ─► RobotState(joint_pos, joint_vel, quat, gyro)        stale 
 events(t)      ─► (mode, Input, source)                               keyboard / remote / script
 Controller.step:
    damp   → q = measured, kp = 0, kd
-   init   → q = blend(start, default pose, 10 s), kp, kd
+   init   → q = q_meas + (default pose − q_meas) × min(n / 100, 1), kp, kd  (2 s)
    policy → DeployPolicy.observe → act (ONNX) → target, blended over the 2 s ramp
 backend.send(q, kp, kd)                                               motor drivers run the PD
 ```
