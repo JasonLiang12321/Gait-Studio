@@ -1,22 +1,25 @@
 """`gait-robot`: run an exported policy on a G1 -- the simulated one or the real one (as
-~/sim2real's base_policy.py with --robot-io zmq / inline).
+~/sim2real's tracking.py / base_policy.py with --robot-io zmq / inline).
 
     uv run gait-robot deploy/<export> --robot sim                 (gait-robot-sim running)
-    uv run --extra g1 gait-robot deploy/<export> --robot g1 [--interface eth0] [--remote]
+    uv run --extra g1 gait-robot deploy/<export> --robot g1 [--interface enP8p1s0] [--remote]
 
 The motors start damping (no stiffness); the robot hangs on the gantry.
 
-    keyboard (this terminal; ~/sim2real's keys)    Unitree remote (--remote, real G1)
+    keyboard (this terminal)                     Unitree remote (--remote, real G1)
     i        init: to the default pose (10 s)       A
-    ]        policy: the walking policy             R1
+    m        policy: ramp 2 s from the held          R1
+             command to the policy's, then walk
     o        damp: no stiffness -- the stop         R2  (also on lost state / Ctrl-C)
     up / w   speed + 0.05 m/s (kept)                left stick forward: speed
     down / s speed - 0.05 m/s                       right stick sideways: turn
     a / d    turn left / right while held
     space    speed 0                                B
 
-Lower the robot onto its feet before "policy" (sim: the viewer's Elastic Band > Length,
-then untick Enabled once it stands). --record saves every step.
+Speed and turn changes print here as they happen, the full status every 5 s.
+
+Lower the robot onto its feet before "policy" (sim: gait-robot-sim's viewer, Elastic Band >
+Length, then untick Enabled once it stands). --record saves every step.
 """
 
 from __future__ import annotations
@@ -32,7 +35,7 @@ import numpy as np
 from gait_robot.runtime import Controller, DeployPolicy, Input, run
 
 BUTTON_MODES = {"A": "init", "R1": "policy", "R2": "damp"}
-KEY_MODES = {"i": "init", "]": "policy", "o": "damp"}  # as ~/sim2real's keyboard
+KEY_MODES = {"i": "init", "m": "policy", "o": "damp"}  # ~/sim2real's, m as tracking.py
 
 
 class Remote:
@@ -48,15 +51,15 @@ class Remote:
             return None, Input()
         pressed = joy.buttons - self.prev
         self.prev = joy.buttons
-        mode = None
+        mode, src = None, "remote"
         for b, m in BUTTON_MODES.items():
             if b in pressed:
-                mode = m
+                mode, src = m, f"remote:{b}"
         if "R2" in joy.buttons:  # the stop wins over anything pressed with it
-            mode = "damp"
+            mode, src = "damp", "remote:R2"
         if "B" in pressed:
-            return mode, Input(presses=["space"])
-        return mode, Input(stick=(joy.ly, joy.rx))
+            return mode, Input(presses=["space"]), src
+        return mode, Input(stick=(joy.ly, joy.rx)), src
 
 
 class Keyboard:
@@ -71,6 +74,7 @@ class Keyboard:
     def __init__(self, listen: bool = True):
         self._lock = threading.Lock()
         self.mode: str | None = None
+        self.mode_key = ""
         self.presses: list[str] = []
         self._seen: dict[str, tuple[float, int]] = {}  # key -> (last time, count)
         self._stop = threading.Event()
@@ -122,7 +126,7 @@ class Keyboard:
         now = time.monotonic() if now is None else now
         with self._lock:
             if key in KEY_MODES:
-                self.mode = KEY_MODES[key]
+                self.mode, self.mode_key = KEY_MODES[key], key
                 return
             self.presses.append(key)
             last, n = self._seen.get(key, (0.0, 0))
@@ -140,7 +144,7 @@ class Keyboard:
         with self._lock:
             mode, self.mode = self.mode, None
             presses, self.presses = self.presses, []
-        return mode, Input(presses=presses, held=held)
+        return mode, Input(presses=presses, held=held), f"keyboard:{self.mode_key}"
 
     def close(self) -> None:
         """Stop reading and give the terminal back its settings (here, not only in the
@@ -152,6 +156,13 @@ class Keyboard:
             termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._saved)
 
 
+def status(ctl: Controller) -> str:
+    mode = "policy (ramping)" if ctl.mode == "policy" and ctl.ramp > 0 else ctl.mode
+    v, w = ctl.policy.twist[0], ctl.policy.twist[2]
+    return (f"mode {mode}  speed {v:.2f} m/s  turn {w:+.2f} rad/s"
+            f"  late {ctl.overruns}  stale {ctl.stale}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="gait-robot", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -159,7 +170,7 @@ def main() -> None:
     ap.add_argument("--robot", choices=("sim", "g1"), required=True)
     ap.add_argument("--remote", action="store_true",
                     help="drive with the Unitree remote instead of this terminal (g1)")
-    ap.add_argument("--interface", default="eth0",
+    ap.add_argument("--interface", default="enP8p1s0",  # the G1's onboard Jetson (~/sim2real's)
                     help="g1: the network interface wired to the robot (ip -br link)")
     ap.add_argument("--domain-id", type=int, default=0)
     ap.add_argument("--sim-host", default="127.0.0.1", help="sim: where gait-robot-sim runs")
@@ -179,18 +190,22 @@ def main() -> None:
     events = Remote(backend) if a.remote else Keyboard()
     rec: list[tuple] = []
     last_print = [0.0]
+    shown = [(0.0, 0.0), -1.0]  # the command last printed, when
 
     def on_step(t, s, c):
         if a.record:
             rec.append((time.time(), c.mode, s.joint_pos.copy(), s.joint_vel.copy(),
                         s.quat.copy(), s.gyro.copy(), pol.twist.copy(), c.action.copy()))
-        if t - last_print[0] >= 1.0:
+        cmd = (round(float(pol.twist[0]), 2), round(float(pol.twist[2]), 2))
+        if cmd != shown[0] and t - shown[1] >= 0.1:  # changes, at most 10 a second
+            shown[:] = [cmd, t]
+            print(f"t={t:6.1f}s  speed {cmd[0]:.2f} m/s  turn {cmd[1]:+.2f} rad/s\r")
+        if t - last_print[0] >= 5.0:
             last_print[0] = t
-            print(f"t={t:6.1f}s  {c.mode:6s}  cmd v={pol.twist[0]:.2f} w={pol.twist[2]:+.2f}"
-                  f"  late={c.overruns} stale={c.stale}\r")
+            print(f"t={t:6.1f}s  {status(c)}\r")
 
     keys = ("A init, R1 policy, R2 damp (stop), B speed 0" if a.remote else
-            "i init, ] policy, o damp (stop), w/s speed, a/d turn, space speed 0")
+            "i init, m policy, o damp (stop), w/s speed, a/d turn, space speed 0")
     print(f"motors damping. {keys}. Ctrl-C quits.\r")
     s_last = [None]
     try:

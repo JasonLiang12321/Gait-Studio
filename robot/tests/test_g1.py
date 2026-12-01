@@ -113,12 +113,13 @@ def test_remote_buttons_and_sticks():
     assert r(0)[0] == "init"
     assert r(0)[0] is None  # held, not pressed again
     sdk.subs["rt/wirelesscontroller"](joy("R1", ly=0.5, rx=-0.2))
-    mode, inp = r(0)
+    mode, inp, _ = r(0)
     assert mode == "policy" and inp.stick == (0.5, -0.2)
     sdk.subs["rt/wirelesscontroller"](joy("B"))
     assert r(0)[1].presses == ["space"]
     sdk.subs["rt/wirelesscontroller"](joy("R1", "R2"))
-    assert r(0)[0] == "damp"  # the stop wins
+    mode, _, src = r(0)
+    assert mode == "damp" and src == "remote:R2"  # the stop wins
 
 
 class _Pol:
@@ -150,8 +151,28 @@ def test_run_damps_when_the_state_goes_stale():
     b = B()
     run(b, ctl, lambda t: ("policy", Input()), until=4.0, log=lambda *_: None,
         sleep=lambda x: None)
-    assert ctl.mode == "damp" and ctl.stale == 2
-    assert b.sent == [1.0, 1.0, 0.0, 0.0]  # policy stiffness, then damping only
+    assert ctl.mode == "damp" and ctl.stale == 2 and ctl.ramp == 0
+    # the policy ramps its stiffness up from the damping held before, then damping only
+    assert b.sent == [0.0, pytest.approx(0.01), 0.0, 0.0]
+
+
+def test_policy_ramps_from_the_held_command(monkeypatch):
+    from gait_robot import runtime
+
+    monkeypatch.setattr(runtime, "RAMP_STEPS", 4)
+    s = RobotState(np.zeros(1), np.zeros(1), np.array([1.0, 0, 0, 0]), np.zeros(3))
+    pol = _Pol()
+    pol.target = lambda a: np.ones(1)  # the policy wants 1 at stiffness 1
+    seen = []
+    pol.observe = lambda s, inp: seen.append(inp) or {}
+    ctl = Controller(pol)
+    ctl.sent = (np.zeros(1), np.full(1, 3.0), np.full(1, 2.0))  # e.g. held stiffer by init
+    ctl.set_mode("policy", s)
+    steps = [ctl.step(s, Input(presses=["up"])) for _ in range(6)]
+    assert [q[0] for q, _, _ in steps] == pytest.approx([0, 0.25, 0.5, 0.75, 1, 1])
+    assert [kp[0] for _, kp, _ in steps] == pytest.approx([3, 2.5, 2, 1.5, 1, 1])
+    assert [i.presses for i in seen] == [[]] * 4 + [["up"]] * 2  # speed 0 while ramping
+
 
 
 @pytest.fixture(autouse=True)
@@ -168,15 +189,15 @@ def test_keyboard_presses_and_holds():
     for i in range(3):  # three quick taps of w: three steps
         k.press("w", now=1.0 + 0.02 * i)
     k.press("a", now=1.0)
-    mode, inp = k(0)
+    mode, inp, _ = k(0)
     assert mode is None and inp.presses == ["w", "w", "w", "a"]
     assert "a" in k.held(now=1.5)  # waiting for the terminal's auto-repeat
     assert "a" not in k.held(now=1.7)  # a single tap: let go
     for i in range(10):  # holding a: auto-repeat every 33 ms
         k.press("a", now=2.0 + 0.5 + 0.033 * i)
     assert "a" in k.held(now=2.9) and "a" not in k.held(now=3.0)  # released: 0.15 s
-    k.press("]", now=3.0)
-    assert k(0)[0] == "policy"
+    k.press("m", now=3.0)
+    assert k(0)[0] == "policy" and k.mode_key == "m"
     k.press("o", now=3.1)
     assert k(0)[0] == "damp"
 

@@ -10,7 +10,9 @@ Every control step (50 Hz):
 
 Modes (Controller): "damp" (no stiffness, damping only: the robot sags; the start and the
 safe stop), "init" (moves from the current pose to the default pose in INIT_SECONDS) and
-"policy" (entering it resets the observation history, as at an episode start in training).
+"policy" (entering it resets the observation history, as at an episode start in training,
+then ramps for RAMP_STEPS from the command being held to the policy's -- targets and gains
+-- with the speed command held at 0, as ~/sim2real's tracking.py "m"; then it walks).
 
 Observation terms (policy.yaml "type"), each the training env's term of the same name:
 
@@ -38,6 +40,7 @@ from typing import Protocol
 import numpy as np
 
 INIT_SECONDS = 10.0  # "init": current pose -> default pose (as ~/sim2real, proven on G1s)
+RAMP_STEPS = 100  # "policy": held command -> the policy's, over 2 s (tracking.py's "m")
 SPEED_STEP = 0.05  # m/s per speed key press
 STICK_DEADZONE = 0.1
 
@@ -263,31 +266,50 @@ class DeployPolicy:
 # -- modes and the loop --------------------------------------------------------------------------
 
 class Controller:
-    """damp / init / policy around a DeployPolicy. Starts in "damp"."""
+    """damp / init / policy around a DeployPolicy. Starts in "damp". Entering "policy"
+    ramps first (self.ramp counts RAMP_STEPS down to 0)."""
 
     def __init__(self, policy: DeployPolicy):
         self.policy = policy
         self.mode = "damp"
         self.init_from: np.ndarray | None = None
         self.init_t = 0.0
+        self.ramp = 0
+        self.ramp_from: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        self.sent: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
         self.obs: dict[str, np.ndarray] = {}
         self.action = np.zeros(policy.num_actions)
 
     def set_mode(self, mode: str, s: RobotState) -> None:
         if mode not in ("damp", "init", "policy"):
             raise ValueError(mode)
+        self.ramp = 0
         if mode == "init":
             self.init_from, self.init_t = np.array(s.joint_pos, float), 0.0
         if mode == "policy":
             self.policy.reset(s)
+            p = self.policy
+            self.ramp_from = self.sent or (np.array(s.joint_pos, float), 0 * p.kp, p.kd)
+            self.ramp = RAMP_STEPS
         self.mode = mode
 
     def step(self, s: RobotState, inp: Input) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        self.sent = out = self._target(s, inp)
+        return out
+
+    def _target(self, s: RobotState, inp: Input):
         p = self.policy
         if self.mode == "policy":
-            self.obs = p.observe(s, inp)
+            ramping = self.ramp > 0
+            self.obs = p.observe(s, Input() if ramping else inp)  # speed 0 while ramping
             self.action = p.act(self.obs)
-            return p.target(self.action), p.kp, p.kd
+            q, kp, kd = p.target(self.action), p.kp, p.kd
+            if ramping:
+                a = 1.0 - self.ramp / RAMP_STEPS  # 0 on the first step, as tracking.py
+                q0, kp0, kd0 = self.ramp_from
+                q, kp, kd = (q0 + a * (q - q0), kp0 + a * (kp - kp0), kd0 + a * (kd - kd0))
+                self.ramp -= 1
+            return q, kp, kd
         if self.mode == "init":
             self.init_t = min(self.init_t + p.dt, INIT_SECONDS)
             a = self.init_t / INIT_SECONDS
@@ -296,10 +318,18 @@ class Controller:
         return np.array(s.joint_pos, float), np.zeros_like(p.kp), p.kd  # damp
 
 
+MODE_MESSAGES = {
+    "init": "Control mode set to init via {src}",
+    "damp": "Control mode set to damp via {src}",
+    "policy": f"Ramping current pose -> policy over {RAMP_STEPS * 0.02:.0f} s via {{src}}",
+}
+RAMP_DONE = "Ramp done: policy in control, w / up to walk"
+
+
 def run(backend: Backend, ctl: Controller, events, until: float, on_step=None,
         log=print, sleep=time.sleep) -> None:
-    """The fixed-rate loop. `events(t)` returns (mode or None, Input) for time t (s since the
-    start); `on_step(t, state, ctl)` is called after each step. Late steps are counted in
+    """The fixed-rate loop. `events(t)` returns (mode or None, Input[, source]) for time t
+    (s since the start; the source names who asked, for the log); `on_step(t, state, ctl)` is called after each step. Late steps are counted in
     ctl.overruns. No fresh state (backend.read() is None) after the first one: the robot
     is switched to "damp" on its last known state (ctl.stale counts those steps)."""
     dt = ctl.policy.dt
@@ -317,12 +347,15 @@ def run(backend: Backend, ctl: Controller, events, until: float, on_step=None,
                 ctl.set_mode("damp", s)
         if fresh is not None:
             s = fresh
-            mode, inp = events(t)
+            mode, inp, *src = events(t)
             if mode is not None and mode != ctl.mode:
                 ctl.set_mode(mode, s)
-                log(f"t={t:.2f}s: mode {mode}")
+                log(f"t={t:.2f}s: " + MODE_MESSAGES[mode].format(src=src[0] if src else "?"))
         if s is not None:
+            ramping = ctl.ramp > 0
             q, kp, kd = ctl.step(s, inp if fresh is not None else Input())
+            if ramping and ctl.ramp == 0 and ctl.mode == "policy":
+                log(f"t={t:.2f}s: {RAMP_DONE}")
             backend.send(q, kp, kd)
             if on_step is not None:
                 on_step(t, s, ctl)

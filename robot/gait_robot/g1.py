@@ -103,7 +103,7 @@ def release_motion_control(sdk: dict, log=print) -> None:
 class G1Backend:
     """read() / send() / close() on a G1, plus joystick()."""
 
-    def __init__(self, joint_names, interface: str = "eth0", domain_id: int = 0,
+    def __init__(self, joint_names, interface: str = "enP8p1s0", domain_id: int = 0,
                  sdk: dict | None = None, log=print, wait_s: float = 5.0):
         if tuple(joint_names) != G1_JOINTS:
             raise ValueError("the policy's joint order is not the G1's motor order")
