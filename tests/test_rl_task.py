@@ -626,6 +626,96 @@ def test_follows_turn(env, yaw):
     del env_cfg
 
 
+def _move_robot_as_reference(env, yaw):
+    """The reference pose (as _pose_robot_as_reference) plus the reference's own pelvis
+    velocities -- forward at the commanded speed (the reference's eases toward it) --
+    turned to face `yaw`."""
+    import torch
+    g = env.command_manager.get_term("gait")
+    _pose_robot_as_reference(env, yaw)
+    c, s = torch.cos(torch.tensor(yaw)), torch.sin(torch.tensor(yaw))
+    rot = lambda a: torch.stack((c * a[:, 0] - s * a[:, 1], s * a[:, 0] + c * a[:, 1],
+                                 a[:, 2]), -1)
+    lin = g.target["pelvis_lin_vel"].clone()
+    lin[:, 0] += env.command_manager.get_command("twist")[:, 0] - g.v_ref
+    v = torch.cat((rot(lin), rot(g.target["pelvis_ang_vel"])), -1)
+    g.robot.write_root_link_velocity_to_sim(v)
+    env.sim.forward()
+    return v
+
+
+@pytest.mark.parametrize("yaw", [0.0, 2.0])
+def test_step17_reference_motion_is_not_an_error(env, yaw):
+    """Step 17: a robot moving exactly as the reference -- its lean, bounce, sway, hip twist
+    and swing -- scores fully on upright, speed tracking and no-veer, and its angular
+    momentum is the reference's; moving otherwise scores less."""
+    import torch
+
+    from gait_studio.rl import style_rewards as S
+    from gait_studio.rl.task import REF_RELATIVE
+    rm = env.reward_manager
+    for name, func, _ in REF_RELATIVE:
+        assert rm.get_term_cfg(name).func is func, name
+    assert rm.get_term_cfg("trust_no_veer").params["ref_twist"] is True
+    g = env.command_manager.get_term("gait")
+    v0 = g.ref.v0  # the top speed: a table row, so only the phase is interpolated
+    _step(env, 5, vx=v0)
+    _hold(env, v0, 0.0)
+    g.v_ref[:] = v0  # (zero actions fall before the reference eases up to speed)
+    g._lookup()
+    v = _move_robot_as_reference(env, yaw)
+    assert float(_trust(env, "upright").min()) > 0.999
+    tr = _trust(env, "track_linear_velocity")
+    assert float(tr.min()) > 0.999, (tr, g.v_ref)
+    veer = rm._term_cfgs[rm._term_names.index("trust_no_veer")]
+    veer.func.reset()
+    assert float(_trust(env, "trust_no_veer").min()) > 0.999
+    # the reference's angular momentum is the training model's for this very state (CPU
+    # MuJoCo on the sim's qpos / qvel; the sensor itself is refreshed by a physics step)
+    import mujoco
+    m = env.sim.mj_model
+    d = mujoco.MjData(m)
+    adr = m.sensor_adr[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SENSOR, "robot/root_angmom")]
+    qp, qv = env.sim.data.qpos.cpu().numpy(), env.sim.data.qvel.cpu().numpy()
+    want = []
+    for e in range(env.num_envs):
+        d.qpos[:], d.qvel[:] = qp[e], qv[e]
+        mujoco.mj_forward(m, d)
+        want.append(d.sensordata[adr:adr + 3].copy())
+    h = g.travel_heading()  # the reference is in the travel frame
+    ref = g.target["angmom"]
+    ref_w = torch.stack((torch.cos(h) * ref[:, 0] - torch.sin(h) * ref[:, 1],
+                         torch.sin(h) * ref[:, 0] + torch.cos(h) * ref[:, 1], ref[:, 2]), -1)
+    torch.testing.assert_close(ref_w.cpu().double(), torch.tensor(np.array(want)),
+                               atol=2e-3, rtol=0)
+    L = env.scene["robot/root_angmom"].data
+    assert float(_trust(env, "angular_momentum").max()) < 0.05 * float((L ** 2).sum(-1).max())
+    # moving otherwise scores less: sideways beyond the sway, more lean than the reference
+    v2 = v.clone()
+    v2[:, 1] += 0.3 * torch.cos(torch.tensor(yaw))  # 30 cm/s sideways beyond the sway
+    v2[:, 0] -= 0.3 * torch.sin(torch.tensor(yaw))
+    g.robot.write_root_link_velocity_to_sim(v2)
+    env.sim.forward()
+    assert float(_trust(env, "track_linear_velocity").max()) < 0.75
+    tilted = g.target["joint_pos"].clone()
+    tilted[:, g.ref.joint_names.index("waist_pitch_joint")] += 0.3  # 17° more lean
+    g.robot.write_joint_state_to_sim(tilted, g.target["joint_vel"].clone())
+    env.sim.forward()
+    assert float(S.torso_tilt(env, "gait", std=0.2 ** 0.5).max()) < 0.75
+
+
+def test_step17_off_restores_mjlab_terms(reference, monkeypatch):
+    from mjlab.tasks.velocity import mdp
+
+    from gait_studio.rl.task import env_cfg
+    monkeypatch.setenv("GAIT_REF_RELATIVE", "0")
+    cfg = env_cfg(reference)
+    assert cfg.rewards["track_linear_velocity"].func is mdp.track_linear_velocity
+    assert cfg.rewards["angular_momentum"].func is mdp.angular_momentum_penalty
+    assert "ref_twist" not in cfg.rewards["trust_no_veer"].params
+    assert cfg.commands["gait"].angular_momentum is False
+
+
 def test_step6_rewards_with_the_slip_fix(reference):
     from gait_studio.rl.task import STYLE_REWARDS, TRUST_REWARDS, env_cfg
     cfg = env_cfg(reference)

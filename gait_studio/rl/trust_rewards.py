@@ -12,6 +12,9 @@ Each is a kernel in [0, 1]:
   follows_turn     yaw rate vs the commanded turn plus the reference's own hip twist
                    (used for turn tracking instead of mjlab's, which also counts roll /
                    pitch rates and the authored twist as error)
+  follows_speed    step 17: pelvis velocity vs the command plus the reference's own bounce,
+                   sway and surge (instead of mjlab's speed tracking)
+and a penalty, angular_momentum_vs_reference (step 17: minus the reference's own).
 
 `holds_line` averages because a style may sway the pelvis from side to side within a
 stride; the drift that matters is what is left after averaging over strides (two 1 s
@@ -84,6 +87,40 @@ def follows_turn(env: ManagerBasedRlEnv, command_name: str, std: float) -> torch
     return torch.exp(-e / std**2)
 
 
+def follows_speed(env: ManagerBasedRlEnv, command_name: str, std: float) -> torch.Tensor:
+    """Step 17: the pelvis velocity vs the command plus the reference's own bounce, sway and
+    surge, in the direction of travel (used for speed tracking instead of mjlab's, which
+    counts every vertical and sideways pelvis velocity as error -- 8 cm of Bounce or Sway
+    cost a perfect copy of the export 40 % of it -- and turns the forward speed into
+    'vertical' when the pelvis is pitched)."""
+    g = _gait(env, command_name)
+    twist = env.command_manager.get_command(g.cfg.twist_command)
+    h = g.travel_heading()
+    v = g.robot.data.root_link_lin_vel_w
+    c, s = torch.cos(h), torch.sin(h)
+    along, side = c * v[:, 0] + s * v[:, 1], -s * v[:, 0] + c * v[:, 1]
+    ref = g.target["pelvis_lin_vel"]  # travel frame, includes the reference speed v_ref
+    want = torch.stack((twist[:, 0] + ref[:, 0] - g.v_ref, twist[:, 1] + ref[:, 1],
+                        ref[:, 2]), -1)
+    e = ((torch.stack((along, side, v[:, 2]), -1) - want) ** 2).sum(-1)
+    return torch.exp(-e / std**2)
+
+
+def angular_momentum_vs_reference(env: ManagerBasedRlEnv, command_name: str,
+                                  sensor_name: str) -> torch.Tensor:
+    """Step 17 (a penalty: negative weight): whole-body angular momentum minus the
+    reference's own (GaitCommandCfg.angular_momentum), squared. mjlab's penalised all of
+    it, so a high knee lift's swing was charged as if the robot were tumbling."""
+    g = _gait(env, command_name)
+    L = env.scene[sensor_name].data
+    ref = g.target["angmom"]  # travel frame
+    h = g.travel_heading()
+    c, s = torch.cos(h), torch.sin(h)
+    ref_w = torch.stack((c * ref[:, 0] - s * ref[:, 1], s * ref[:, 0] + c * ref[:, 1],
+                         ref[:, 2]), -1)
+    return ((L - ref_w) ** 2).sum(-1)
+
+
 class holds_line:
     """Averaged (two `tau`-second averages in series): no sideways drift (`axis="side"`, m/s,
     in the direction of travel) or no unasked-for turning (`axis="yaw"`, the yaw-rate error
@@ -99,7 +136,7 @@ class holds_line:
         self.avg[ids] = 0.0
 
     def __call__(self, env: ManagerBasedRlEnv, command_name: str, axis: str, std: float,
-                 tau: float = 1.0) -> torch.Tensor:
+                 tau: float = 1.0, ref_twist: bool = False) -> torch.Tensor:
         g = _gait(env, command_name)
         d = g.robot.data
         if axis == "side":
@@ -110,6 +147,9 @@ class holds_line:
         else:
             twist = env.command_manager.get_command(g.cfg.twist_command)
             x = d.root_link_ang_vel_w[:, 2] - twist[:, 2]
+            if ref_twist:  # step 17: the style's own hip twist is not veering (as follows_turn;
+                # a slow cycle's twist outlasts the 1 s averages: up to 22 % of this term)
+                x = x - g.target["pelvis_ang_vel"][:, 2]
         a = min(env.step_dt / tau, 1.0)
         self.inner += (x - self.inner) * a
         self.avg += (self.inner - self.avg) * a

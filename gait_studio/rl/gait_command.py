@@ -52,6 +52,46 @@ def _quat_mul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
                         aw * bz + ax * by - ay * bx + az * bw), dim=-1)
 
 
+def _add_reference_angmom(ref: Reference, mj_model, robot, sensor: str) -> None:
+    """Step 17: the reference's own whole-body angular momentum (the training model's
+    `sensor`, about the centre of mass, travel frame), per table row and phase and for
+    stepping in place, added as an "angmom" field so lookups interpolate it."""
+    import mujoco
+
+    d = mujoco.MjData(mj_model)
+    idx = robot.indexing
+    fq, fv = idx.free_joint_q_adr.cpu().numpy(), idx.free_joint_v_adr.cpu().numpy()
+    jq, jv = idx.joint_q_adr.cpu().numpy(), idx.joint_v_adr.cpu().numpy()
+    cols = [ref.joint_names.index(n) for n in robot.joint_names]
+    adr = mj_model.sensor_adr[mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_SENSOR, sensor)]
+    R = np.zeros(9)
+
+    def angmom(t: dict[str, np.ndarray]) -> np.ndarray:  # fields (..., k) -> (..., 3)
+        lead = t["pelvis_quat"].shape[:-1]
+        flat = {k: v.reshape(-1, v.shape[-1]) for k, v in t.items()}
+        out = np.zeros((len(flat["pelvis_quat"]), 3))
+        for i in range(len(out)):
+            d.qpos[:], d.qvel[:] = 0.0, 0.0
+            d.qpos[fq[0:3]] = flat["pelvis_pos"][i]
+            d.qpos[fq[3:7]] = flat["pelvis_quat"][i]
+            d.qpos[jq] = flat["joint_pos"][i, cols]
+            mujoco.mju_quat2Mat(R, flat["pelvis_quat"][i])
+            d.qvel[fv[0:3]] = flat["pelvis_lin_vel"][i]
+            d.qvel[fv[3:6]] = R.reshape(3, 3).T @ flat["pelvis_ang_vel"][i]  # local
+            d.qvel[jv] = flat["joint_vel"][i, cols]
+            mujoco.mj_forward(mj_model, d)
+            out[i] = d.sensordata[adr:adr + 3]
+        return out.reshape(*lead, 3)
+
+    keys = ("pelvis_pos", "pelvis_quat", "joint_pos", "pelvis_lin_vel", "pelvis_ang_vel",
+            "joint_vel")
+    as_np = lambda tab: {k: tab[k].double().cpu().numpy() for k in keys}
+    f32 = lambda a: torch.as_tensor(a, dtype=torch.float32, device=ref.device)
+    ref.table["angmom"] = f32(angmom(as_np(ref.table)))
+    if ref.in_place is not None:
+        ref.in_place["angmom"] = f32(angmom(as_np(ref.in_place)))
+
+
 class GaitCommand(CommandTerm):
     cfg: GaitCommandCfg
 
@@ -68,6 +108,8 @@ class GaitCommand(CommandTerm):
         self.contact_weight = torch.zeros(n, device=self.device)
         self.turn_in_place = torch.zeros(n, device=self.device)
         self._ghost_model = None
+        if cfg.angular_momentum:
+            _add_reference_angmom(self.ref, env.sim.mj_model, self.robot, cfg.angmom_sensor)
         self._lookup()
 
     # -- command interface -------------------------------------------------------------------
@@ -189,6 +231,10 @@ class GaitCommandCfg(CommandTermCfg):
     hold_clock_when_standing: bool = True
     """Step 6: the phase stops while standing (speed 0, no turn), so the observed clock
     gives the policy nothing to move to."""
+    angular_momentum: bool = False
+    """Step 17: add the reference's own angular momentum to its table ("angmom" target),
+    for trust_rewards.angular_momentum_vs_reference."""
+    angmom_sensor: str = "robot/root_angmom"
 
     def build(self, env: ManagerBasedRlEnv) -> GaitCommand:
         return GaitCommand(self, env)

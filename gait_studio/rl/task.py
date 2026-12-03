@@ -8,6 +8,8 @@
   height) and its speed curriculum are removed; the style rewards (STYLE_REWARDS,
   style_rewards.py), the trust rewards (TRUST_REWARDS, trust_rewards.py), turn tracking
   against the reference's own hip twist, and the short-step penalty (rhythm.py) are added.
+  Step 17 (REF_RELATIVE): upright, speed tracking, angular momentum and no-veer count only
+  what differs from the reference's own motion (GAIT_REF_RELATIVE=0: as before).
 - sim-to-real: the sim2real.py changes (observations, command delay, randomised physics),
   or, when GAIT_ROA_STAGE is set, that teacher-student stage's (roa.py).
   GAIT_SIM2REAL=0 leaves them out; GAIT_SIM2REAL_SKIP=obs,delay,physics skips parts.
@@ -122,6 +124,16 @@ STYLE_REWARDS = {
     "style_foot_spacing_wide": ("foot_spacing", 0.5, {"std": 0.1}),  # m
 }
 
+# Step 17: mjlab terms scored against the reference instead of a fixed target: name ->
+# (function, params). Stds as mjlab's: upright sqrt(0.2) (now on the gravity-vector
+# difference from the reference's torso, ~ the tilt angle), speed 0.5 m/s.
+REF_RELATIVE = (
+    ("upright", style_rewards.torso_tilt, {"std": 0.2 ** 0.5}),
+    ("track_linear_velocity", trust_rewards.follows_speed, {"std": 0.5}),
+    ("angular_momentum", trust_rewards.angular_momentum_vs_reference,
+     {"sensor_name": "robot/root_angmom"}),
+)
+
 # Step 6: trust rewards (trust_rewards.py). Trust comes first: each weighs as much as the
 # heaviest style term, so where they conflict the style gives way.
 TRUST_REWARDS = {
@@ -202,6 +214,17 @@ def env_cfg(reference: str | Path, play: bool = False) -> ManagerBasedRlEnvCfg:
     cfg.rewards["track_angular_velocity_strict"] = RewardTermCfg(
         func=getattr(trust_rewards, func), weight=weight,
         params={"command_name": "gait", **params})
+
+    # Step 17: a style's own motion is not an error. Four terms compared the robot with a
+    # fixed target, so a perfect copy of the export lost reward for its own lean, bounce,
+    # sway, hip twist and swing; each now counts only what differs from the reference
+    # (names and weights kept). GAIT_REF_RELATIVE=0: the terms as before.
+    if os.environ.get("GAIT_REF_RELATIVE", "1") != "0":
+        for name, func, params in REF_RELATIVE:
+            cfg.rewards[name] = RewardTermCfg(func=func, weight=cfg.rewards[name].weight,
+                                              params={"command_name": "gait", **params})
+        cfg.rewards["trust_no_veer"].params["ref_twist"] = True
+        cfg.commands["gait"].angular_momentum = True
 
     # Step 11: what a real G1 changes (sim2real.py): real-sensor observations with history,
     # command latency, randomised motors and contacts.

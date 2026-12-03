@@ -141,6 +141,21 @@ def pelvis_tilt(env: ManagerBasedRlEnv, command_name: str, std: float) -> torch.
     return torch.exp(-e / std**2)
 
 
+def torso_tilt(env: ManagerBasedRlEnv, command_name: str, std: float,
+               body: str = "torso_link") -> torch.Tensor:
+    """Step 17: torso roll / pitch vs the reference's (gravity as seen from the torso), in
+    place of mjlab's `upright` (gravity vs straight up), which scored a style's lean as an
+    error -- a 20° Lean slider cost 55 % of it at a perfect copy of the export."""
+    g = _gait(env, command_name)
+    k = g.ref.body_names.index(body)
+    b = list(g.robot.body_names).index(body)
+    down = torch.tensor([0.0, 0.0, -1.0], device=env.device).expand(env.num_envs, 3)
+    ref = quat_apply_inverse(g.target["body_quat"][:, k], down)
+    robot = quat_apply_inverse(g.robot.data.body_link_quat_w[:, b], down)
+    e = ((robot - ref) ** 2).sum(-1)
+    return torch.exp(-e / std**2)
+
+
 def side_velocity(env: ManagerBasedRlEnv, g: GaitCommand) -> torch.Tensor:
     """(N,) the pelvis' sideways velocity across its direction of travel (m/s, left +)."""
     h = g.travel_heading()
