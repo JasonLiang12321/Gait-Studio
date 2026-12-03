@@ -714,7 +714,8 @@ class App:
         with gui.add_folder("Gait", expand_by_default=True):
             self.gui_motion = gui.add_markdown("")
             self.gui_watch = gui.add_slider(
-                "Watch at (m/s)", min=0.0, max=1.0, step=0.01, initial_value=self.anchor.speed,
+                "Watch at (m/s)", min=0.0, max=max(1.0, self.anchor.speed), step=0.01,
+                initial_value=self.anchor.speed,
                 hint="Play your motion slower, down to standing still at 0 (read-only): "
                      "generated from it with shorter and slower steps, your style in full down "
                      "to 0.3 m/s, then fading into standing. It ends at your motion's speed.")
