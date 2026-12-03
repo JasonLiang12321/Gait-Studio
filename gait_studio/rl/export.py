@@ -30,7 +30,6 @@ from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
-from gait_robot.runtime import SPEED_STEP  # the robot runtime's keyboard step
 
 CHECK_ROBOTS = 32
 CHECK_STEPS = 250  # control steps (5 s)
@@ -188,29 +187,33 @@ def to_yaml(conf: dict) -> str:
 
 # The trace's drive, in keyboard terms (the deploy twist_command's keys), so the deploy side
 # can replay it through its own command class: (control step, key presses, keys held from
-# then on). 15 s: stand, walk at 0.3 / 0.6, turn left while walking, top speed, stop, turn
-# right in place, stop.
-TRACE_SCRIPT = ((50, ("up",) * 6, ()), (150, ("up",) * 6, ()), (250, (), ("a",)),
-                (350, (), ()), (400, ("up",) * 5, ()), (500, ("down",) * 17, ()),
-                (560, (), ("d",)), (660, (), ()), (700, ("space",), ()))
+# then on). 15 s with the hold-to-walk keys (e / up, q / down set the speed, w held walks):
+# stand, walk at 0.3 / 0.6, turn left while walking, top speed, release w (stop, the set
+# speed kept), turn right in place, lower the set speed standing, space, w held at 0.
+TRACE_SCRIPT = ((50, ("e",) * 6, ("w",)), (150, ("up",) * 6, ("w",)), (250, (), ("w", "a")),
+                (350, (), ("w",)), (400, ("e",) * 5, ("w",)), (500, (), ()),
+                (560, (), ("d",)), (660, ("q",) * 3, ()), (700, ("space",), ("w",)))
 TRACE_STEPS = 750
 TRACE_ROBOTS = 4
 
 
 def trace_commands(max_speed: float, max_turn: float):
     """Per control step: (key presses, held keys, forward speed, yaw rate) of TRACE_SCRIPT,
-    with the deploy keyboard rules (presses step the speed, held a / d turn)."""
+    the speed and turn from the robot runtime's own keyboard class (TwistCommand), so the
+    trace follows its rules whenever they change."""
+    from types import SimpleNamespace
+
+    from gait_robot.runtime import Input, TwistCommand
+
     events = {s: (k, h) for s, k, h in TRACE_SCRIPT}
-    speed, held = 0.0, ()
+    keyboard, out = TwistCommand(max_speed, max_turn), SimpleNamespace(twist=None)
+    held = ()
     for t in range(TRACE_STEPS):
         keys = ()
         if t in events:
             keys, held = events[t]
-        for k in keys:
-            speed = 0.0 if k == "space" else speed + (SPEED_STEP if k == "up" else -SPEED_STEP)
-            speed = min(max(round(speed, 6), 0.0), max_speed)
-        turn = (("a" in held) - ("d" in held)) * max_turn
-        yield keys, held, speed, turn
+        keyboard.update(None, Input(presses=list(keys), held=set(held)), out)
+        yield keys, held, float(out.twist[0]), float(out.twist[2])
 
 
 def record_trace(env, policy, conf: dict, path: Path) -> None:
