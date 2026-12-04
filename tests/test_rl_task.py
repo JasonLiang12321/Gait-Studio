@@ -655,7 +655,8 @@ def test_step17_reference_motion_is_not_an_error(env, yaw):
     from gait_studio.rl.task import REF_RELATIVE
     rm = env.reward_manager
     for name, func, _ in REF_RELATIVE:
-        assert rm.get_term_cfg(name).func is func, name
+        f = rm.get_term_cfg(name).func
+        assert f is func or (isinstance(func, type) and isinstance(f, func)), name
     assert rm.get_term_cfg("trust_no_veer").params["ref_twist"] is True
     g = env.command_manager.get_term("gait")
     v0 = g.ref.v0  # the top speed: a table row, so only the phase is interpolated
@@ -702,6 +703,44 @@ def test_step17_reference_motion_is_not_an_error(env, yaw):
     g.robot.write_joint_state_to_sim(tilted, g.target["joint_vel"].clone())
     env.sim.forward()
     assert float(S.torso_tilt(env, "gait", std=0.2 ** 0.5).max()) < 0.75
+
+
+def test_step17b_action_rate_counts_only_change_beyond_the_reference(env):
+    """Step 17b: actions that follow the reference's joint targets step by step pay ~0
+    action rate (mjlab's charged them for the reference's own motion); holding the action
+    still while the reference moves pays what the reference's change would have."""
+    import torch
+
+    from gait_studio.rl import trust_rewards as T
+    rm = env.reward_manager
+    term = rm.get_term_cfg("action_rate_l2")
+    assert isinstance(term.func, T.action_rate_vs_reference) and term.weight < 0
+    i = rm.active_terms.index("action_rate_l2")
+    paid = lambda: rm._step_reward[:, i] / term.weight  # (the step's own value)
+    g = env.command_manager.get_term("gait")
+    act = env.action_manager.get_term("joint_pos")
+    cols = [g.ref.joint_names.index(n) for n in act.target_names]
+    follow = lambda: (g.target["joint_pos"][:, cols] - act.offset) / act.scale
+    ours, stock = [], []
+    for k in range(30):
+        _hold(env, g.ref.v0, 0.0)
+        a = follow()
+        prev = env.action_manager.action.clone()
+        env.step(a)
+        if k < 2:  # the action before the loop was not the reference's
+            continue
+        ok = env.episode_length_buf > 1  # not just reset (the history restarts at zero)
+        ours.append(paid()[ok])
+        stock.append(((a - prev) ** 2).sum(-1)[ok])
+    ours, stock = torch.cat(ours), torch.cat(stock)
+    assert len(ours) > 0 and float(stock.mean()) > 1e-3  # mjlab's would charge the reference
+    assert float(ours.abs().max()) < 1e-6 * max(1.0, float(stock.max()))
+    held = follow()
+    env.step(held)
+    want = (follow() - held) ** 2  # the reference moved on, the action did not
+    env.step(held)
+    ok = env.episode_length_buf > 1
+    assert float(paid()[ok].mean()) > 0.5 * float(want.sum(-1)[ok].mean()) > 0
 
 
 def test_step17_off_restores_mjlab_terms(reference, monkeypatch):

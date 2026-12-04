@@ -121,6 +121,35 @@ def angular_momentum_vs_reference(env: ManagerBasedRlEnv, command_name: str,
     return ((L - ref_w) ** 2).sum(-1)
 
 
+class action_rate_vs_reference:
+    """Step 17b (a penalty: negative weight): the change in the action from one step to the
+    next minus the reference's own change (its joint targets in action units), squared and
+    summed. mjlab's action_rate_l2 charged a perfect copy of the export for the export's own
+    motion -- on a G1 the wrists' action scale is tiny (5 N m motors), so a flapping-wrist
+    style at 1.33 m/s cost 0.55 per step, more than the whole arm style reward paid. Like
+    mjlab's, the history is zero after a reset (the first step counts the action itself
+    minus the reference's)."""
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+        g = _gait(env, cfg.params["command_name"])
+        act = env.action_manager.get_term(cfg.params.get("action_name", "joint_pos"))
+        self.cols = [g.ref.joint_names.index(n) for n in act.target_names]
+        self.act = act
+        self.prev = torch.zeros(env.num_envs, len(self.cols), device=env.device)
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        self.prev[slice(None) if env_ids is None else env_ids] = 0.0
+
+    def __call__(self, env: ManagerBasedRlEnv, command_name: str,
+                 action_name: str = "joint_pos") -> torch.Tensor:
+        g = _gait(env, command_name)
+        ref = (g.target["joint_pos"][:, self.cols] - self.act.offset) / self.act.scale
+        am = env.action_manager
+        e = ((am.action - am.prev_action) - (ref - self.prev)) ** 2
+        self.prev = ref.clone()
+        return e.sum(-1)
+
+
 class holds_line:
     """Averaged (two `tau`-second averages in series): no sideways drift (`axis="side"`, m/s,
     in the direction of travel) or no unasked-for turning (`axis="yaw"`, the yaw-rate error

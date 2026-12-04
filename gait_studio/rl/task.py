@@ -8,8 +8,9 @@
   height) and its speed curriculum are removed; the style rewards (STYLE_REWARDS,
   style_rewards.py), the trust rewards (TRUST_REWARDS, trust_rewards.py), turn tracking
   against the reference's own hip twist, and the short-step penalty (rhythm.py) are added.
-  Step 17 (REF_RELATIVE): upright, speed tracking, angular momentum and no-veer count only
-  what differs from the reference's own motion (GAIT_REF_RELATIVE=0: as before).
+  Step 17 (REF_RELATIVE): upright, speed tracking, angular momentum, action rate and
+  no-veer count only what differs from the reference's own motion (GAIT_REF_RELATIVE=0:
+  as before).
 - sim-to-real: the sim2real.py changes (observations, command delay, randomised physics),
   or, when GAIT_ROA_STAGE is set, that teacher-student stage's (roa.py).
   GAIT_SIM2REAL=0 leaves them out; GAIT_SIM2REAL_SKIP=obs,delay,physics skips parts.
@@ -132,6 +133,9 @@ REF_RELATIVE = (
     ("track_linear_velocity", trust_rewards.follows_speed, {"std": 0.5}),
     ("angular_momentum", trust_rewards.angular_momentum_vs_reference,
      {"sensor_name": "robot/root_angmom"}),
+    # step 17b: action smoothness beyond the reference's own change (mjlab's charged a
+    # flapping-wrist style 0.55 per step for a perfect copy)
+    ("action_rate_l2", trust_rewards.action_rate_vs_reference, {}),
 )
 
 # Step 6: trust rewards (trust_rewards.py). Trust comes first: each weighs as much as the
