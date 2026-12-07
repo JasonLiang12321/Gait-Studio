@@ -2,8 +2,8 @@ schema_version: 2
 robot: unitree_g1_mjlab
 symmetric: true
 motion:
-  speed: 0.292
-  cadence: 0.7143
+  speed: 0.822
+  cadence: 1.1364
   timing:
     liftoff: 0.6
     foot_flat: 0.0
@@ -21,18 +21,18 @@ motion:
       pitch: 0.06
       yaw: -0.08
     joints:
-      left_hip_pitch_joint: -0.917134
-      left_hip_roll_joint: 0.38592
-      left_hip_yaw_joint: 0.119496
-      left_knee_joint: 1.492528
-      left_ankle_pitch_joint: -0.744763
-      left_ankle_roll_joint: -0.090564
-      right_hip_pitch_joint: -0.629177
-      right_hip_roll_joint: -0.242826
-      right_hip_yaw_joint: 0.011934
-      right_knee_joint: 1.52867
-      right_ankle_pitch_joint: -0.629692
-      right_ankle_roll_joint: 0.195703
+      left_hip_pitch_joint: -1.06303
+      left_hip_roll_joint: 0.36702
+      left_hip_yaw_joint: 0.118854
+      left_knee_joint: 1.361492
+      left_ankle_pitch_joint: -0.481208
+      left_ankle_roll_joint: -0.027175
+      right_hip_pitch_joint: -0.480892
+      right_hip_roll_joint: -0.259149
+      right_hip_yaw_joint: -0.000693
+      right_knee_joint: 1.468627
+      right_ankle_pitch_joint: -0.713384
+      right_ankle_roll_joint: 0.224427
       waist_yaw_joint: 0.0
       waist_roll_joint: -0.12
       waist_pitch_joint: 0.10472
@@ -60,17 +60,17 @@ motion:
       pitch: 0.06
       yaw: -0.077625
     joints:
-      left_hip_pitch_joint: -0.901985
-      left_hip_roll_joint: 0.356089
-      left_hip_yaw_joint: 0.146608
-      left_knee_joint: 1.535369
-      left_ankle_pitch_joint: -0.731983
-      left_ankle_roll_joint: -0.061619
-      right_hip_pitch_joint: -0.628135
-      right_hip_roll_joint: -0.267716
-      right_hip_yaw_joint: 0.079965
-      right_knee_joint: 1.581469
-      right_ankle_pitch_joint: -0.582669
+      left_hip_pitch_joint: -1.044436
+      left_hip_roll_joint: 0.349562
+      left_hip_yaw_joint: 0.143386
+      left_knee_joint: 1.447409
+      left_ankle_pitch_joint: -0.505578
+      left_ankle_roll_joint: -0.006977
+      right_hip_pitch_joint: -0.429354
+      right_hip_roll_joint: -0.296187
+      right_hip_yaw_joint: 0.055888
+      right_knee_joint: 1.487641
+      right_ankle_pitch_joint: -0.68321
       right_ankle_roll_joint: 0.23562
       waist_yaw_joint: 0.0
       waist_roll_joint: -0.114127
@@ -99,17 +99,17 @@ motion:
       pitch: 0.06
       yaw: -0.064721
     joints:
-      left_hip_pitch_joint: -0.885647
-      left_hip_roll_joint: 0.324333
-      left_hip_yaw_joint: 0.171759
-      left_knee_joint: 1.580471
-      left_ankle_pitch_joint: -0.721929
-      left_ankle_roll_joint: -0.025635
-      right_hip_pitch_joint: -0.624469
-      right_hip_roll_joint: -0.287258
-      right_hip_yaw_joint: 0.132469
-      right_knee_joint: 1.636274
-      right_ankle_pitch_joint: -0.551856
+      left_hip_pitch_joint: -1.014233
+      left_hip_roll_joint: 0.324036
+      left_hip_yaw_joint: 0.171628
+      left_knee_joint: 1.517891
+      left_ankle_pitch_joint: -0.539282
+      left_ankle_roll_joint: 0.020303
+      right_hip_pitch_joint: -0.374515
+      right_hip_roll_joint: -0.327541
+      right_hip_yaw_joint: 0.086525
+      right_knee_joint: 1.505906
+      right_ankle_pitch_joint: -0.662666
       right_ankle_roll_joint: 0.23562
       waist_yaw_joint: 0.0
       waist_roll_joint: -0.097082
@@ -138,17 +138,17 @@ motion:
       pitch: 0.06
       yaw: -0.043228
     joints:
-      left_hip_pitch_joint: -0.828555
-      left_hip_roll_joint: 0.29226
-      left_hip_yaw_joint: 0.193197
-      left_knee_joint: 1.538629
-      left_ankle_pitch_joint: -0.728797
-      left_ankle_roll_joint: -0.007024
-      right_hip_pitch_joint: -0.71153
-      right_hip_roll_joint: -0.339481
-      right_hip_yaw_joint: 0.123445
-      right_knee_joint: 1.745496
-      right_ankle_pitch_joint: -0.548893
+      left_hip_pitch_joint: -0.932111
+      left_hip_roll_joint: 0.292579
+      left_hip_yaw_joint: 0.194419
+      left_knee_joint: 1.490272
+      left_ankle_pitch_joint: -0.586599
+      left_ankle_roll_joint: 0.029665
+      right_hip_pitch_joint: -0.48598
+      right_hip_roll_joint: -0.374135
+      right_hip_yaw_joint: 0.086279
+      right_knee_joint: 1.61624
+      right_ankle_pitch_joint: -0.62657
       right_ankle_roll_joint: 0.23562
       waist_yaw_joint: 0.0
       waist_roll_joint: -0.070534
@@ -177,17 +177,17 @@ motion:
       pitch: 0.06
       yaw: -0.020343
     joints:
-      left_hip_pitch_joint: -0.764089
-      left_hip_roll_joint: 0.259593
-      left_hip_yaw_joint: 0.208201
-      left_knee_joint: 1.474038
-      left_ankle_pitch_joint: -0.734922
-      left_ankle_roll_joint: 0.006012
-      right_hip_pitch_joint: -0.901457
-      right_hip_roll_joint: -0.456509
-      right_hip_yaw_joint: 0.057711
-      right_knee_joint: 1.901386
-      right_ankle_pitch_joint: -0.575196
+      left_hip_pitch_joint: -0.843403
+      left_hip_roll_joint: 0.2578
+      left_hip_yaw_joint: 0.209758
+      left_knee_joint: 1.443685
+      left_ankle_pitch_joint: -0.633269
+      left_ankle_roll_joint: 0.033012
+      right_hip_pitch_joint: -0.79723
+      right_hip_roll_joint: -0.475547
+      right_hip_yaw_joint: 0.02059
+      right_knee_joint: 1.818571
+      right_ankle_pitch_joint: -0.582798
       right_ankle_roll_joint: 0.23562
       waist_yaw_joint: 0.0
       waist_roll_joint: -0.037082
@@ -216,18 +216,18 @@ motion:
       pitch: 0.06
       yaw: 0.002713
     joints:
-      left_hip_pitch_joint: -0.702219
-      left_hip_roll_joint: 0.227056
-      left_hip_yaw_joint: 0.210642
-      left_knee_joint: 1.407669
-      left_ankle_pitch_joint: -0.74112
-      left_ankle_roll_joint: 0.008732
-      right_hip_pitch_joint: -1.098369
-      right_hip_roll_joint: -0.5781
-      right_hip_yaw_joint: -0.017385
-      right_knee_joint: 2.04648
-      right_ankle_pitch_joint: -0.627473
-      right_ankle_roll_joint: 0.232798
+      left_hip_pitch_joint: -0.757189
+      left_hip_roll_joint: 0.223984
+      left_hip_yaw_joint: 0.211886
+      left_knee_joint: 1.394996
+      left_ankle_pitch_joint: -0.678198
+      left_ankle_roll_joint: 0.026183
+      right_hip_pitch_joint: -1.136708
+      right_hip_roll_joint: -0.578048
+      right_hip_yaw_joint: -0.031886
+      right_knee_joint: 2.008287
+      right_ankle_pitch_joint: -0.558713
+      right_ankle_roll_joint: 0.214572
       waist_yaw_joint: 0.0
       waist_roll_joint: 0.0
       waist_pitch_joint: 0.10472
@@ -255,18 +255,18 @@ motion:
       pitch: 0.06
       yaw: 0.024721
     joints:
-      left_hip_pitch_joint: -0.652376
-      left_hip_roll_joint: 0.195749
-      left_hip_yaw_joint: 0.194825
-      left_knee_joint: 1.359917
-      left_ankle_pitch_joint: -0.747941
-      left_ankle_roll_joint: -0.002965
-      right_hip_pitch_joint: -1.204975
-      right_hip_roll_joint: -0.63709
-      right_hip_yaw_joint: -0.060445
-      right_knee_joint: 2.120715
-      right_ankle_pitch_joint: -0.669366
-      right_ankle_roll_joint: 0.200241
+      left_hip_pitch_joint: -0.682035
+      left_hip_roll_joint: 0.195491
+      left_hip_yaw_joint: 0.195138
+      left_knee_joint: 1.360312
+      left_ankle_pitch_joint: -0.719843
+      left_ankle_roll_joint: 0.005498
+      right_hip_pitch_joint: -1.325576
+      right_hip_roll_joint: -0.624595
+      right_hip_yaw_joint: -0.062415
+      right_knee_joint: 2.091637
+      right_ankle_pitch_joint: -0.537749
+      right_ankle_roll_joint: 0.166504
       waist_yaw_joint: 0.0
       waist_roll_joint: 0.037082
       waist_pitch_joint: 0.10472
@@ -294,18 +294,18 @@ motion:
       pitch: 0.06
       yaw: 0.045404
     joints:
-      left_hip_pitch_joint: -0.614709
-      left_hip_roll_joint: 0.185699
-      left_hip_yaw_joint: 0.164826
-      left_knee_joint: 1.332234
-      left_ankle_pitch_joint: -0.758279
-      left_ankle_roll_joint: -0.028759
-      right_hip_pitch_joint: -1.181071
-      right_hip_roll_joint: -0.620532
-      right_hip_yaw_joint: -0.115313
-      right_knee_joint: 1.954356
-      right_ankle_pitch_joint: -0.627706
-      right_ankle_roll_joint: 0.144502
+      left_hip_pitch_joint: -0.615757
+      left_hip_roll_joint: 0.187434
+      left_hip_yaw_joint: 0.163233
+      left_knee_joint: 1.337718
+      left_ankle_pitch_joint: -0.758445
+      left_ankle_roll_joint: -0.029277
+      right_hip_pitch_joint: -1.323153
+      right_hip_roll_joint: -0.611435
+      right_hip_yaw_joint: -0.134199
+      right_knee_joint: 1.843681
+      right_ankle_pitch_joint: -0.397726
+      right_ankle_roll_joint: 0.083775
       waist_yaw_joint: 0.0
       waist_roll_joint: 0.070534
       waist_pitch_joint: 0.10472
@@ -333,18 +333,18 @@ motion:
       pitch: 0.06
       yaw: 0.064721
     joints:
-      left_hip_pitch_joint: -0.597126
-      left_hip_roll_joint: 0.202409
-      left_hip_yaw_joint: 0.123099
-      left_knee_joint: 1.347496
-      left_ankle_pitch_joint: -0.751182
-      left_ankle_roll_joint: -0.070988
-      right_hip_pitch_joint: -1.110763
-      right_hip_roll_joint: -0.531442
-      right_hip_yaw_joint: -0.135898
-      right_knee_joint: 1.707954
-      right_ankle_pitch_joint: -0.578252
-      right_ankle_roll_joint: 0.095739
+      left_hip_pitch_joint: -0.559001
+      left_hip_roll_joint: 0.204877
+      left_hip_yaw_joint: 0.124201
+      left_knee_joint: 1.338541
+      left_ankle_pitch_joint: -0.778975
+      left_ankle_roll_joint: -0.080654
+      right_hip_pitch_joint: -1.26452
+      right_hip_roll_joint: -0.519986
+      right_hip_yaw_joint: -0.160612
+      right_knee_joint: 1.527376
+      right_ankle_pitch_joint: -0.263527
+      right_ankle_roll_joint: 0.017251
       waist_yaw_joint: 0.0
       waist_roll_joint: 0.097082
       waist_pitch_joint: 0.10472
@@ -372,18 +372,18 @@ motion:
       pitch: 0.06
       yaw: 0.076781
     joints:
-      left_hip_pitch_joint: -0.610194
-      left_hip_roll_joint: 0.224042
-      left_hip_yaw_joint: 0.058697
-      left_knee_joint: 1.435408
-      left_ankle_pitch_joint: -0.695719
-      left_ankle_roll_joint: -0.130677
-      right_hip_pitch_joint: -1.006707
-      right_hip_roll_joint: -0.437885
-      right_hip_yaw_joint: -0.114198
-      right_knee_joint: 1.572606
-      right_ankle_pitch_joint: -0.664121
-      right_ankle_roll_joint: 0.089791
+      left_hip_pitch_joint: -0.518233
+      left_hip_roll_joint: 0.232473
+      left_hip_yaw_joint: 0.066713
+      left_knee_joint: 1.398674
+      left_ankle_pitch_joint: -0.754093
+      left_ankle_roll_joint: -0.150184
+      right_hip_pitch_joint: -1.157573
+      right_hip_roll_joint: -0.41728
+      right_hip_yaw_joint: -0.125648
+      right_knee_joint: 1.405952
+      right_ankle_pitch_joint: -0.363318
+      right_ankle_roll_joint: 0.017682
       waist_yaw_joint: 0.0
       waist_roll_joint: 0.114127
       waist_pitch_joint: 0.10472

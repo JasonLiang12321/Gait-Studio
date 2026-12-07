@@ -53,6 +53,7 @@ NUM_ENVS = 8192  # default (MimicLite: 8192 a GPU; ~1.5x the experience a second
 NUM_MINI_BATCHES = 8  # with NUM_ENVS: the mini-batch size of 4096 x 4 (rsl_rl default)
 TURN_RATE = 0.5  # rad/s: yaw-rate commands in [-TURN_RATE, TURN_RATE]
 STANDING_SHARE = 0.2  # share of commands that are exactly 0 (stand still)
+SPEED_FLOOR = 0.2  # m/s: step 18, speed error scaled by max(|command|, this)
 FORWARD_SHARE = 0.2  # share of commands that walk straight (no turning)
 # mjlab gait-shaping terms: the style reference replaces them (added later, not edited in)
 GAIT_SHAPING = ("pose", "air_time", "foot_clearance", "foot_swing_height")
@@ -130,7 +131,11 @@ STYLE_REWARDS = {
 # difference from the reference's torso, ~ the tilt angle), speed 0.5 m/s.
 REF_RELATIVE = (
     ("upright", style_rewards.torso_tilt, {"std": 0.2 ** 0.5}),
-    ("track_linear_velocity", trust_rewards.follows_speed, {"std": 0.5}),
+    # step 18 (a test): the speed error scaled by the command, so slow walking pays
+    # (GAIT_SPEED_RELATIVE=0: step 17's fixed 0.5 m/s)
+    ("track_linear_velocity", trust_rewards.follows_speed,
+     {"std": 0.5, "relative_floor": SPEED_FLOOR} if os.environ.get("GAIT_SPEED_RELATIVE", "1")
+     != "0" else {"std": 0.5}),
     ("angular_momentum", trust_rewards.angular_momentum_vs_reference,
      {"sensor_name": "robot/root_angmom"}),
     # step 17b: action smoothness beyond the reference's own change (mjlab's charged a

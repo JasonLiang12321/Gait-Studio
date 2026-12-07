@@ -88,12 +88,18 @@ def follows_turn(env: ManagerBasedRlEnv, command_name: str, std: float) -> torch
     return torch.exp(-e / std**2)
 
 
-def follows_speed(env: ManagerBasedRlEnv, command_name: str, std: float) -> torch.Tensor:
+def follows_speed(env: ManagerBasedRlEnv, command_name: str, std: float,
+                  relative_floor: float | None = None) -> torch.Tensor:
     """Step 17: the pelvis velocity vs the command plus the reference's own bounce, sway and
     surge, in the direction of travel (used for speed tracking instead of mjlab's, which
     counts every vertical and sideways pelvis velocity as error -- 8 cm of Bounce or Sway
     cost a perfect copy of the export 40 % of it -- and turns the forward speed into
-    'vertical' when the pelvis is pitched)."""
+    'vertical' when the pelvis is pitched).
+
+    Step 18 (test): with `relative_floor`, the error is scaled by the commanded speed (std
+    becomes std * max(|command|, relative_floor)). At a fixed std of 0.5 m/s, standing still
+    when told to walk 0.1 m/s kept 96 % of the reward, so the policies never walked slower
+    than ~0.15 m/s; scaled (floor 0.2), it keeps 37 %."""
     g = _gait(env, command_name)
     twist = env.command_manager.get_command(g.cfg.twist_command)
     h = g.travel_heading()
@@ -104,6 +110,8 @@ def follows_speed(env: ManagerBasedRlEnv, command_name: str, std: float) -> torc
     want = torch.stack((twist[:, 0] + ref[:, 0] - g.v_ref, twist[:, 1] + ref[:, 1],
                         ref[:, 2]), -1)
     e = ((torch.stack((along, side, v[:, 2]), -1) - want) ** 2).sum(-1)
+    if relative_floor is not None:
+        std = std * twist[:, :2].norm(dim=-1).clamp(min=relative_floor)
     return torch.exp(-e / std**2)
 
 
