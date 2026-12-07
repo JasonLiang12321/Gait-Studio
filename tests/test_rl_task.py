@@ -691,6 +691,11 @@ def test_step17_reference_motion_is_not_an_error(env, yaw):
                                atol=2e-3, rtol=0)
     L = env.scene["robot/root_angmom"].data
     assert float(_trust(env, "angular_momentum").max()) < 0.05 * float((L ** 2).sum(-1).max())
+    # step 17c: the torso's roll / pitch rate is the reference's own (mjlab's charged it)
+    w = g.robot.data.body_link_ang_vel_w[:, list(g.robot.body_names).index("torso_link")]
+    stock = (w[:, :2] ** 2).sum(-1)
+    assert float(stock.max()) > 1e-4  # the reference's torso rocks: mjlab's would charge it
+    assert float(_trust(env, "body_ang_vel").max()) < 0.02 * float(stock.max())
     # moving otherwise scores less: sideways beyond the sway, more lean than the reference
     v2 = v.clone()
     v2[:, 1] += 0.3 * torch.cos(torch.tensor(yaw))  # 30 cm/s sideways beyond the sway

@@ -55,7 +55,8 @@ def _quat_mul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 def _add_reference_angmom(ref: Reference, mj_model, robot, sensor: str) -> None:
     """Step 17: the reference's own whole-body angular momentum (the training model's
     `sensor`, about the centre of mass, travel frame), per table row and phase and for
-    stepping in place, added as an "angmom" field so lookups interpolate it."""
+    stepping in place, added as an "angmom" field so lookups interpolate it; step 17c: the
+    torso's angular velocity too (travel frame), as "torso_ang_vel"."""
     import mujoco
 
     d = mujoco.MjData(mj_model)
@@ -64,12 +65,14 @@ def _add_reference_angmom(ref: Reference, mj_model, robot, sensor: str) -> None:
     jq, jv = idx.joint_q_adr.cpu().numpy(), idx.joint_v_adr.cpu().numpy()
     cols = [ref.joint_names.index(n) for n in robot.joint_names]
     adr = mj_model.sensor_adr[mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_SENSOR, sensor)]
+    torso = int(robot.indexing.body_ids[list(robot.body_names).index("torso_link")])
     R = np.zeros(9)
+    vel6 = np.zeros(6)
 
-    def angmom(t: dict[str, np.ndarray]) -> np.ndarray:  # fields (..., k) -> (..., 3)
+    def angmom(t: dict[str, np.ndarray]) -> np.ndarray:  # fields (..., k) -> (..., 6)
         lead = t["pelvis_quat"].shape[:-1]
         flat = {k: v.reshape(-1, v.shape[-1]) for k, v in t.items()}
-        out = np.zeros((len(flat["pelvis_quat"]), 3))
+        out = np.zeros((len(flat["pelvis_quat"]), 6))
         for i in range(len(out)):
             d.qpos[:], d.qvel[:] = 0.0, 0.0
             d.qpos[fq[0:3]] = flat["pelvis_pos"][i]
@@ -80,16 +83,21 @@ def _add_reference_angmom(ref: Reference, mj_model, robot, sensor: str) -> None:
             d.qvel[fv[3:6]] = R.reshape(3, 3).T @ flat["pelvis_ang_vel"][i]  # local
             d.qvel[jv] = flat["joint_vel"][i, cols]
             mujoco.mj_forward(mj_model, d)
-            out[i] = d.sensordata[adr:adr + 3]
-        return out.reshape(*lead, 3)
+            out[i, :3] = d.sensordata[adr:adr + 3]
+            mujoco.mj_objectVelocity(mj_model, d, mujoco.mjtObj.mjOBJ_BODY, torso, vel6, 0)
+            out[i, 3:] = vel6[:3]  # world angular velocity (the reference travels along x)
+        return out.reshape(*lead, 6)
 
     keys = ("pelvis_pos", "pelvis_quat", "joint_pos", "pelvis_lin_vel", "pelvis_ang_vel",
             "joint_vel")
     as_np = lambda tab: {k: tab[k].double().cpu().numpy() for k in keys}
     f32 = lambda a: torch.as_tensor(a, dtype=torch.float32, device=ref.device)
-    ref.table["angmom"] = f32(angmom(as_np(ref.table)))
+    both = angmom(as_np(ref.table))
+    ref.table["angmom"], ref.table["torso_ang_vel"] = f32(both[..., :3]), f32(both[..., 3:])
     if ref.in_place is not None:
-        ref.in_place["angmom"] = f32(angmom(as_np(ref.in_place)))
+        both = angmom(as_np(ref.in_place))
+        ref.in_place["angmom"] = f32(both[..., :3])
+        ref.in_place["torso_ang_vel"] = f32(both[..., 3:])
 
 
 class GaitCommand(CommandTerm):

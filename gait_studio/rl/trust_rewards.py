@@ -14,7 +14,8 @@ Each is a kernel in [0, 1]:
                    pitch rates and the authored twist as error)
   follows_speed    step 17: pelvis velocity vs the command plus the reference's own bounce,
                    sway and surge (instead of mjlab's speed tracking)
-and a penalty, angular_momentum_vs_reference (step 17: minus the reference's own).
+and penalties, each minus the reference's own: angular_momentum_vs_reference (step 17),
+action_rate_vs_reference (17b) and torso_ang_vel_vs_reference (17c).
 
 `holds_line` averages because a style may sway the pelvis from side to side within a
 stride; the drift that matters is what is left after averaging over strides (two 1 s
@@ -119,6 +120,20 @@ def angular_momentum_vs_reference(env: ManagerBasedRlEnv, command_name: str,
     ref_w = torch.stack((c * ref[:, 0] - s * ref[:, 1], s * ref[:, 0] + c * ref[:, 1],
                          ref[:, 2]), -1)
     return ((L - ref_w) ** 2).sum(-1)
+
+
+def torso_ang_vel_vs_reference(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
+    """Step 17c (a penalty: negative weight): the torso's roll / pitch rate minus the
+    reference's own, squared. mjlab's body_ang_vel penalised all of it, so a style's torso
+    rock and twist cost a perfect copy (titan_run_1.33: 0.12 per step at 1.33 m/s)."""
+    g = _gait(env, command_name)
+    b = list(g.robot.body_names).index("torso_link")
+    w = g.robot.data.body_link_ang_vel_w[:, b]
+    ref = g.target["torso_ang_vel"]  # travel frame
+    h = g.travel_heading()
+    c, s = torch.cos(h), torch.sin(h)
+    ref_x, ref_y = c * ref[:, 0] - s * ref[:, 1], s * ref[:, 0] + c * ref[:, 1]
+    return (w[:, 0] - ref_x) ** 2 + (w[:, 1] - ref_y) ** 2
 
 
 class action_rate_vs_reference:
