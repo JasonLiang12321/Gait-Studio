@@ -719,6 +719,12 @@ class App:
                 hint="Play your motion slower, down to standing still at 0 (read-only): "
                      "generated from it with shorter and slower steps, your style in full down "
                      "to 0.3 m/s, then fading into standing. It ends at your motion's speed.")
+            self.gui_backwards = gui.add_checkbox(
+                "Walk backwards", initial_value=False,
+                hint="Preview (read-only): play the motion in reverse, so the robot walks "
+                     "backwards -- every pose and planted foot the same, landing toe first. "
+                     "This is how a trained policy would walk backwards from this motion. "
+                     "Nothing is saved or exported.")
             self.gui_start = gui.add_button_group("Start over", ("↺ Default walk",
                                                                   "✚ Standing"))
             self.gui_lock = gui.add_checkbox(
@@ -871,6 +877,9 @@ class App:
         self.gui_strip.on_update(guarded(self.set_filmstrip))
         self.gui_frames.on_update(guarded(self.set_filmstrip))
         self.gui_onion.on_update(guarded(lambda: self._render()))
+        self.gui_backwards.on_update(guarded(
+            lambda: None if self.playing or not self.gui_backwards.value
+            else self.set_playing(True)))  # ticking it plays the preview
         self.gui_add_frames.on_click(lambda _: self.add_selected_frames())
         self.gui_preset.on_update(guarded(lambda: self.open_preset(self.gui_preset.value)))
         for key, h in self.gui_style.items():
@@ -1881,8 +1890,9 @@ class App:
             if not self.playing:
                 return
             tr = self.traj
-            self.phase = (self.phase + tr.cadence * dt) % 1.0
-            self.travel += tr.speed * dt
+            sign = -1.0 if self.gui_backwards.value else 1.0  # backwards: the loop in reverse
+            self.phase = (self.phase + sign * tr.cadence * dt) % 1.0
+            self.travel += sign * tr.speed * dt
             self._render()
 
     def qpos_of(self, k: G.CycleKeyframe) -> np.ndarray:

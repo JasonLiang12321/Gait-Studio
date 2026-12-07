@@ -49,6 +49,8 @@ def observation_terms(env, ref) -> dict:
     """The actor's terms (policy order) as deploy runtime terms."""
     from gait_studio.rl.gait_command import ACCEL
     from gait_studio.rl.task import TURN_RATE
+    # step 19: the backwards range the policy was trained with (0: forward only)
+    back = float(env.command_manager.get_term("gait").cfg.back_speed)
 
     om = env.observation_manager
     out = {}
@@ -65,11 +67,11 @@ def observation_terms(env, ref) -> dict:
                          "history_steps": _history_steps(c.history_length)}
         elif name == "command":
             out[name] = {"type": "twist_command", "max_speed": float(ref.v0),
-                         "max_turn": float(TURN_RATE)}
+                         "max_turn": float(TURN_RATE), "max_back_speed": back}
         elif name == "gait_phase":
             out[name] = {"type": "gait_phase", "v0": float(ref.v0),
                          "cadence0": float(ref.cadence0), "stand_ramp": float(ref.stand_ramp),
-                         "accel": float(ACCEL)}
+                         "accel": float(ACCEL), "back_speed": back}
         elif name == "base_lin_vel":
             raise ValueError("base_lin_vel: a G1 cannot measure it; export a student "
                              "(GAIT_ROA_STAGE=student) checkpoint")
@@ -189,15 +191,18 @@ def to_yaml(conf: dict) -> str:
 # can replay it through its own command class: (control step, key presses, keys held from
 # then on). 15 s with the hold-to-walk keys (e / up, q / down set the speed, w held walks):
 # stand, walk at 0.3 / 0.6, turn left while walking, top speed, release w (stop, the set
-# speed kept), turn right in place, lower the set speed standing, space, w held at 0.
+# speed kept), turn right in place, lower the set speed standing, space, w held at 0;
+# step 19: set speed -0.2 (backwards; held at 0 when the policy has no backwards range),
+# walk back, turn left walking back, stop.
 TRACE_SCRIPT = ((50, ("e",) * 6, ("w",)), (150, ("up",) * 6, ("w",)), (250, (), ("w", "a")),
                 (350, (), ("w",)), (400, ("e",) * 5, ("w",)), (500, (), ()),
-                (560, (), ("d",)), (660, ("q",) * 3, ()), (700, ("space",), ("w",)))
-TRACE_STEPS = 750
+                (560, (), ("d",)), (660, ("q",) * 3, ()), (700, ("space",), ("w",)),
+                (750, ("q",) * 4, ("w",)), (850, (), ("w", "a")), (900, ("space",), ()))
+TRACE_STEPS = 950
 TRACE_ROBOTS = 4
 
 
-def trace_commands(max_speed: float, max_turn: float):
+def trace_commands(max_speed: float, max_turn: float, max_back_speed: float = 0.0):
     """Per control step: (key presses, held keys, forward speed, yaw rate) of TRACE_SCRIPT,
     the speed and turn from the robot runtime's own keyboard class (TwistCommand), so the
     trace follows its rules whenever they change."""
@@ -206,7 +211,8 @@ def trace_commands(max_speed: float, max_turn: float):
     from gait_robot.runtime import Input, TwistCommand
 
     events = {s: (k, h) for s, k, h in TRACE_SCRIPT}
-    keyboard, out = TwistCommand(max_speed, max_turn), SimpleNamespace(twist=None)
+    keyboard = TwistCommand(max_speed, max_turn, max_back_speed=max_back_speed)
+    out = SimpleNamespace(twist=None)
     held = ()
     for t in range(TRACE_STEPS):
         keys = ()
@@ -233,6 +239,8 @@ def record_trace(env, policy, conf: dict, path: Path) -> None:
     def zero_clock(ids):
         g.phase[ids] = 0.0
         g.v_ref[ids] = 0.0
+        g.v_signed[ids] = 0.0
+        g.direction[ids] = 1.0
 
     g._resample_command = zero_clock
     cmd = conf["observation"]["command"]
@@ -249,7 +257,8 @@ def record_trace(env, policy, conf: dict, path: Path) -> None:
     tw._resample_command = lambda ids: hold(0.0, 0.0)  # the deploy side starts at 0
     obs, _ = env.reset()
     act = None  # set at step 0, used from step 1
-    for t, (keys, held, v, w) in enumerate(trace_commands(cmd["max_speed"], cmd["max_turn"])):
+    for t, (keys, held, v, w) in enumerate(trace_commands(cmd["max_speed"], cmd["max_turn"],
+                                                              cmd.get("max_back_speed", 0.0))):
         if t > 0:  # step t's command, then the step that observation t comes from
             hold(v, w)
             obs, _, term, trunc, _ = env.step(act)
@@ -314,7 +323,11 @@ def main() -> None:
     ap.add_argument("--reference", required=True, type=Path)
     ap.add_argument("--checkpoint", required=True, type=Path)
     ap.add_argument("--out", type=Path, help="default: deploy/<export name>")
+    ap.add_argument("--forward-only", action="store_true",
+                    help="no backwards commands: a policy trained before step 19")
     a = ap.parse_args()
+    if a.forward_only:
+        os.environ["GAIT_BACKWARDS"] = "0"
     os.environ.setdefault("GAIT_ROA_STAGE", "student")
     r = export(a.reference, a.checkpoint, a.out or Path("deploy", a.reference.stem))
     ok = r["max_diff"] <= CHECK_TOL

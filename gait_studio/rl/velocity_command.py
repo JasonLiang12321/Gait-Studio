@@ -2,7 +2,7 @@
 
 - a share of commands that turn in place (speed 0, turning), which mjlab's sampler almost
   never produces (its standing commands don't turn, random speeds are rarely ~0);
-- browser-viewer sliders for only what this task commands: forward speed (0 .. v0) and
+- browser-viewer sliders for only what this task commands: forward speed (-back .. v0) and
   turning (mjlab's sliders also need a sideways range, which is fixed at 0 here), driven
   by the keyboard too (teleop.py).
 """
@@ -57,20 +57,21 @@ class StyleVelocityCommand(UniformVelocityCommand):
             enabled = server.gui.add_checkbox("Enable", initial_value=self.cfg.teleop)
             speed = server.gui.add_slider("Speed (m/s)", min=r.lin_vel_x[0],
                                           max=max(r.lin_vel_x[1], r.lin_vel_x[0] + 0.01),
-                                          step=0.01, initial_value=r.lin_vel_x[0])
+                                          step=0.01, initial_value=max(r.lin_vel_x[0], 0.0))
             turn = server.gui.add_slider("Turn (rad/s)", min=r.ang_vel_z[0],
                                          max=r.ang_vel_z[1], step=0.05, initial_value=0.0)
             stop = server.gui.add_button("Stop")
 
             @stop.on_click
             def _(_) -> None:
-                speed.value, turn.value = r.lin_vel_x[0], 0.0
+                speed.value, turn.value = max(r.lin_vel_x[0], 0.0), 0.0
 
             # Step 5: keyboard teleop (arrows / WASD / Space) drives these sliders
             from gait_studio.rl import teleop
             self.keyboard = teleop.attach(server, enabled, speed, turn,
                                           max_speed=r.lin_vel_x[1], turn_rate=r.ang_vel_z[1],
-                                          track_camera=self.cfg.teleop)
+                                          track_camera=self.cfg.teleop,
+                                          min_speed=min(r.lin_vel_x[0], 0.0))
 
         self._joystick_enabled = enabled
         self._joystick_sliders = [speed, turn]

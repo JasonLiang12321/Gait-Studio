@@ -753,6 +753,23 @@ def test_watch_a_generated_speed(app):
     assert app.view_speed is None
 
 
+def test_walk_backwards_plays_the_loop_in_reverse(app):
+    """The backwards preview runs the phase and the floor the other way, showing the same
+    poses as forward playback at each phase."""
+    app.gui_backwards.value = True
+    app.set_playing(True)
+    tr = app.traj
+    phase, travel = app.phase, app.travel
+    app.tick(0.1)
+    assert np.isclose((phase - app.phase) % 1.0, tr.cadence * 0.1)
+    assert np.isclose(app.travel - travel, -tr.speed * 0.1)
+    np.testing.assert_allclose(app.data.qpos, tr.qpos_at(app.phase))
+    app.gui_backwards.value = False
+    phase = app.phase
+    app.tick(0.1)
+    assert np.isclose((app.phase - phase) % 1.0, tr.cadence * 0.1)
+
+
 def test_standing_poses_stand_still(app):
     """Standing poses walk at 0 m/s: playing stands still and nothing slides; the panel says
     the motion steps in place and other speeds can't be generated yet."""

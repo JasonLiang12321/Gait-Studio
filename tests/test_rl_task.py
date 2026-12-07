@@ -21,12 +21,15 @@ def reference(robot, tmp_path_factory):
 def test_commands_come_from_the_export(reference):
     from mjlab.tasks.velocity.mdp import UniformVelocityCommandCfg
 
-    from gait_studio.rl.task import STANDING_SHARE, TURN_RATE, env_cfg
+    from gait_studio.rl.task import BACK_FRACTION, STANDING_SHARE, TURN_RATE, env_cfg
     v0 = float(np.load(reference)["v0"])
+    back = round(BACK_FRACTION * v0, 3)  # step 19: backwards down to half the top speed
     for play in (False, True):
-        t = env_cfg(reference, play=play).commands["twist"]
+        cfg = env_cfg(reference, play=play)
+        t = cfg.commands["twist"]
         assert isinstance(t, UniformVelocityCommandCfg)
-        assert t.ranges.lin_vel_x == pytest.approx((0.0, v0))
+        assert t.ranges.lin_vel_x == pytest.approx((-back, v0))
+        assert cfg.commands["gait"].back_speed == pytest.approx(back)
         assert t.ranges.lin_vel_y == (0.0, 0.0)
         assert t.ranges.ang_vel_z == (-TURN_RATE, TURN_RATE)
         assert not t.heading_command and t.rel_standing_envs == STANDING_SHARE
@@ -99,6 +102,7 @@ def test_reference_follows_the_command(env):
     import torch
     g = env.command_manager.get_term("gait")
     g.v_ref[:] = 0.0
+    g.v_signed[:] = 0.0
     _step(env, 25, vx=0.8)  # 0.5 s
     torch.testing.assert_close(g.v_ref, torch.full_like(g.v_ref, 0.25), atol=1e-5, rtol=0)
     p0 = g.phase.clone()
@@ -562,6 +566,7 @@ def test_step_timing():
     n = 3
     found = torch.zeros(n, 2)
     g = types.SimpleNamespace(ref=ref, phase=torch.zeros(n), v_ref=torch.full((n,), 0.2),
+                              direction=torch.ones(n),
                               cfg=types.SimpleNamespace(twist_command="twist"))
     twist = torch.zeros(n, 3)
     env = types.SimpleNamespace(
@@ -637,7 +642,7 @@ def _move_robot_as_reference(env, yaw):
     rot = lambda a: torch.stack((c * a[:, 0] - s * a[:, 1], s * a[:, 0] + c * a[:, 1],
                                  a[:, 2]), -1)
     lin = g.target["pelvis_lin_vel"].clone()
-    lin[:, 0] += env.command_manager.get_command("twist")[:, 0] - g.v_ref
+    lin[:, 0] += env.command_manager.get_command("twist")[:, 0] - g.v_signed
     v = torch.cat((rot(lin), rot(g.target["pelvis_ang_vel"])), -1)
     g.robot.write_root_link_velocity_to_sim(v)
     env.sim.forward()
@@ -663,6 +668,7 @@ def test_step17_reference_motion_is_not_an_error(env, yaw):
     _step(env, 5, vx=v0)
     _hold(env, v0, 0.0)
     g.v_ref[:] = v0  # (zero actions fall before the reference eases up to speed)
+    g.v_signed[:] = v0
     g._lookup()
     v = _move_robot_as_reference(env, yaw)
     assert float(_trust(env, "upright").min()) > 0.999
@@ -880,6 +886,7 @@ def test_step_symmetry():
     n = 2
     found = torch.zeros(n, 2)
     g = types.SimpleNamespace(phase=torch.zeros(n), v_ref=torch.full((n,), 0.2),
+                              direction=torch.ones(n),
                               cfg=types.SimpleNamespace(twist_command="twist"))
     twist = torch.zeros(n, 3)
     env = types.SimpleNamespace(
@@ -986,6 +993,7 @@ def _fake_clock_env(n=1, rate=0.5, dt=0.02):
     from types import SimpleNamespace as NS
     import torch
     g = NS(phase=torch.zeros(n), v_ref=torch.full((n,), 0.3), turn_in_place=torch.zeros(n),
+           direction=torch.ones(n),
            cfg=NS(twist_command="twist"),
            robot=NS(data=NS(root_link_lin_vel_w=torch.zeros(n, 3))),
            ref=NS(liftoff_at=lambda v: torch.full_like(v, 0.6), in_place=None))
@@ -1231,3 +1239,132 @@ def test_export_history_order_and_yaml():
     text = to_yaml({"h": _history_steps(3), "j": names, "k": names})
     assert "&" not in text and "h: [2, 1, 0]" in text
     assert yaml.load(text, Loader=yaml.FullLoader) == {"h": [2, 1, 0], "j": names, "k": names}
+
+
+# -- step 19: walking backwards ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("yaw", [0.0, 2.0])
+def test_step19_backwards_is_the_reference_in_reverse(env, yaw):
+    """Commanded backwards, the clock runs back at the cadence of that speed and the target is
+    the export's pose at that phase with every velocity negated; a robot moving exactly so
+    scores fully on upright, speed tracking and no-veer, and its angular momentum is the
+    (reversed) reference's."""
+    import torch
+    g = env.command_manager.get_term("gait")
+    back = g.cfg.back_speed
+    assert back > 0
+    g.v_signed[:], g.v_ref[:] = 0.0, 0.0  # (the env is shared: start from standing)
+    _step(env, 3, vx=-back)
+    assert float(g.v_signed.max()) < 0 and bool((g.direction == -1).all())
+    g.v_signed[:], g.v_ref[:] = -back, back  # (zero actions fall before it is at speed)
+    phase = g.phase.clone()
+    _step(env, 1, vx=-back)
+    torch.testing.assert_close(g.v_signed, torch.full_like(g.v_signed, -back))
+    torch.testing.assert_close((phase - g.phase) % 1.0,
+                               g.ref.cadence(g.v_ref) * env.step_dt, atol=1e-5, rtol=0)
+    fwd = g.ref.lookup(g.v_ref, g.phase)
+    torch.testing.assert_close(g.target["joint_pos"], fwd["joint_pos"])
+    torch.testing.assert_close(g.target["pelvis_lin_vel"], -fwd["pelvis_lin_vel"])
+    torch.testing.assert_close(g.target["joint_vel"], -fwd["joint_vel"])
+    _hold(env, -back, 0.0)
+    v = _move_robot_as_reference(env, yaw)
+    assert float(v[:, :2].norm(dim=-1).min()) > 0.5 * back  # moving (backwards)
+    assert float(_trust(env, "upright").min()) > 0.999
+    tr = _trust(env, "track_linear_velocity")
+    assert float(tr.min()) > 0.999, tr
+    rm = env.reward_manager
+    rm._term_cfgs[rm._term_names.index("trust_no_veer")].func.reset()
+    assert float(_trust(env, "trust_no_veer").min()) > 0.999
+    # walking forward at that speed instead scores ~0 on speed tracking
+    _hold(env, back, 0.0)
+    assert float(_trust(env, "track_linear_velocity").max()) < 0.05
+
+
+def test_step19_step_timing_backwards():
+    """With the clock running back, a foot lands at its liftoff phase and lifts at 0 (the
+    forward events swapped), and a foot that makes no step while the clock runs back past
+    its moment drops to 0."""
+    import math
+    import types
+
+    import torch
+
+    from gait_studio.reference import Reference
+    from gait_studio.rl.style_rewards import step_timing
+    ref = Reference("exports/exaggerated_walk.npz")
+    n = 2
+    found = torch.zeros(n, 2)
+    v = torch.full((n,), 0.2)
+    lo = float(ref.liftoff_at(v)[0])
+    g = types.SimpleNamespace(ref=ref, phase=torch.zeros(n), v_ref=v,
+                              direction=-torch.ones(n),
+                              cfg=types.SimpleNamespace(twist_command="twist"))
+    twist = torch.zeros(n, 3)
+    env = types.SimpleNamespace(
+        num_envs=n, device="cpu", step_dt=0.02,
+        scene={"feet": types.SimpleNamespace(data=types.SimpleNamespace(found=found))},
+        command_manager=types.SimpleNamespace(get_term=lambda _: g,
+                                              get_command=lambda _: twist))
+    term = step_timing(None, env)
+    call = lambda: term(env, "gait", "feet", std=0.1)
+    term.prev[:] = False  # both feet in the air
+    g.phase = torch.tensor([lo, lo - 0.07])  # left lands on time / 0.07 cycle late (back)
+    found[:, 0] = 1
+    r = call()
+    assert abs(float(r[0]) - 0.25) < 1e-4
+    assert abs(float(r[1]) - 0.25 * math.exp(-0.49)) < 1e-3
+    g.phase[:] = 0.001  # left lifts at 0
+    found[:, 0] = 0
+    r = call()
+    assert abs(float(r[0]) - 0.5) < 2e-3
+    # no touchdown while the clock runs back past half a cycle from it -> 0
+    far = (lo + 0.5) % 1.0
+    g.phase[:] = (far + 0.05) % 1.0
+    call()  # (the clock is here now)
+    term.score[:] = 1.0
+    term.seen[:] = False
+    g.phase[:] = (far - 0.05) % 1.0  # a small step back past the left touchdown's check
+    r = call()
+    assert abs(float(r[0]) - 0.75) < 1e-4
+
+
+def test_step19_eval_and_keyboard_go_backwards():
+    from gait_studio.rl.evaluate import commands
+    from gait_studio.rl.teleop import KeyboardDriver
+    c = commands(0.853, back=0.35)
+    assert [v for k, v, _ in c if k == "walk back"] == [-0.1, -0.2, -0.3, -0.35]
+    assert not [k for k, _, _ in commands(0.853) if k == "walk back"]
+    en, sp, tu = _Box(False), _Box(0.0), _Box(0.0)
+    k = KeyboardDriver(en, sp, tu, max_speed=0.853, turn_rate=0.5, min_speed=-0.35)
+    for i in range(1, 12):
+        k.message(f"gs-key {i} down:down")
+    assert sp.value == -0.35  # capped at the backwards range
+    k.message("gs-key 20 stop:down")
+    assert sp.value == 0.0
+
+
+def test_step18b_only_forward_error_scales_with_the_command(env):
+    """Speed tracking: a forward error is measured against the command (std 0.5 x
+    max(|command|, 0.2)), a sideways one against the fixed 0.5 m/s."""
+    import math
+
+    import torch
+
+    from gait_studio.rl.task import SPEED_FLOOR
+    g = env.command_manager.get_term("gait")
+    v = 0.1
+    _step(env, 2, vx=v)
+    g.v_signed[:], g.v_ref[:] = v, v
+    g._lookup()
+    _hold(env, v, 0.0)
+    base = _move_robot_as_reference(env, 0.0)
+    assert float(_trust(env, "track_linear_velocity").min()) > 0.999
+    for axis, dv, std in ((0, 0.05, 0.5 * max(v, SPEED_FLOOR)), (1, 0.1, 0.5)):
+        off = base.clone()
+        off[:, axis] += dv
+        g.robot.write_root_link_velocity_to_sim(off)
+        env.sim.forward()
+        r = _trust(env, "track_linear_velocity")
+        torch.testing.assert_close(r, torch.full_like(r, math.exp(-(dv / std) ** 2)),
+                                   atol=2e-3, rtol=0)

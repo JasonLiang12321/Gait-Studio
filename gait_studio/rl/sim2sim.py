@@ -16,7 +16,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
-from gait_robot.runtime import SPEED_STEP
+from gait_robot.runtime import Input, TwistCommand
 from gait_robot.sim2sim import (
     END,
     GANTRY,
@@ -72,22 +72,26 @@ def drive_training(export_dir: Path, robots: int = ROBOTS) -> list[Run]:
     def zero_clock(ids):
         g.phase[ids] = 0.0
         g.v_ref[ids] = 0.0
+        g.v_signed[ids] = 0.0
+        g.direction[ids] = 1.0
 
     tw._resample_command = lambda ids: hold(0.0, 0.0)  # the deploy side starts at 0
     g._resample_command = zero_clock
     env.reset()
     obs = venv.get_observations()
-    events, speed, held = list(TIMELINE), 0.0, set()
+    # the keys through the runtime's own command class (its set speed, w held to walk, the
+    # backwards range), as the deploy drive
+    events, held, keyboard = list(TIMELINE), set(), TwistCommand(**mc)
+    out = type("Out", (), {"twist": None})()
     rec = {k: [] for k in ("t", "pos", "quat", "feet", "cmd")}
     t = GANTRY["policy"]
     while t < END:
         while events and t >= events[0][0]:
             _, keys, h, _ = events.pop(0)
-            for k in keys:
-                speed = 0.0 if k == "space" else speed + (SPEED_STEP if k == "up" else -SPEED_STEP)
-                speed = min(max(round(speed, 6), 0.0), mc["max_speed"])
             held = set(h)
-        hold(speed, ((("a" in held) - ("d" in held)) * mc["max_turn"]))
+            keyboard.update(None, Input(presses=list(keys), held=held), out)
+        keyboard.update(None, Input(held=held), out)
+        hold(float(out.twist[0]), float(out.twist[2]))
         with torch.no_grad():
             obs, *_ = venv.step(policy(obs))
         t += env.step_dt

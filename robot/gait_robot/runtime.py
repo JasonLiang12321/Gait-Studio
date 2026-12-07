@@ -149,14 +149,16 @@ class ActionHistory(_History):
 
 
 class TwistCommand:
-    """(forward speed, 0, yaw rate), clamped to the trained range.
+    """(forward speed, 0, yaw rate), clamped to the trained range: -max_back_speed (walking
+    backwards, a policy trained with it; 0 in older exports) to max_speed.
     Keys: e / up and q / down step the set speed by SPEED_STEP (kept, also across mode
-    changes); w held walks at it, released stops; space sets it to 0; left / a and right / d
-    turn while held. A joystick: left stick forward is the speed (proportional), right stick
-    sideways turns."""
+    changes; below 0 it walks backwards); w held walks at it, released stops; space sets it
+    to 0; left / a and right / d turn while held. A joystick: left stick forward / back is
+    the speed (proportional), right stick sideways turns."""
 
-    def __init__(self, max_speed, max_turn, **_):
+    def __init__(self, max_speed, max_turn, max_back_speed=0.0, **_):
         self.max_speed, self.max_turn = float(max_speed), float(max_turn)
+        self.max_back_speed = float(max_back_speed)
         self.speed = 0.0
         self.cmd = np.zeros(3)
 
@@ -166,7 +168,9 @@ class TwistCommand:
     def update(self, s, inp: Input, policy):
         if inp.stick is not None:
             dz = lambda x: 0.0 if abs(x) < STICK_DEADZONE else x
-            v, w = max(dz(inp.stick[0]), 0.0) * self.max_speed, -dz(inp.stick[1]) * self.max_turn
+            x = dz(inp.stick[0])
+            v = x * (self.max_speed if x >= 0 else self.max_back_speed)
+            w = -dz(inp.stick[1]) * self.max_turn
         else:
             for k in inp.presses:
                 if k in ("up", "e"):
@@ -175,10 +179,10 @@ class TwistCommand:
                     self.speed -= SPEED_STEP
                 elif k == "space":
                     self.speed = 0.0
-            self.speed = min(max(round(self.speed, 6), 0.0), self.max_speed)
+            self.speed = min(max(round(self.speed, 6), -self.max_back_speed), self.max_speed)
             turn = (bool({"left", "a"} & inp.held)) - (bool({"right", "d"} & inp.held))
             v, w = self.speed * ("w" in inp.held), turn * self.max_turn
-        self.cmd[:] = (min(max(v, 0.0), self.max_speed), 0.0,
+        self.cmd[:] = (min(max(v, -self.max_back_speed), self.max_speed), 0.0,
                        min(max(w, -self.max_turn), self.max_turn))
         policy.twist = self.cmd.copy()
 
@@ -187,29 +191,33 @@ class TwistCommand:
 
 
 class GaitPhase:
-    """The gait phase clock (gait_studio GaitCommand): the reference speed follows the
-    commanded speed at `accel` m/s²; the phase advances at
-    cadence0 * sqrt(max(v_ref, stand_ramp) / v0) cycles/s and holds while standing (v_ref 0,
-    no turn). No time passes on the first step after a reset (the training env's reset
-    path). Reads the twist_command term, so it must come after it."""
+    """The gait phase clock (gait_studio GaitCommand): the signed reference speed follows the
+    commanded speed (-back_speed .. v0) at `accel` m/s²; the phase advances at
+    cadence0 * sqrt(max(|v_ref|, stand_ramp) / v0) cycles/s -- backwards while v_ref < 0 (the
+    export with time reversed; at 0 the last direction is kept) -- and holds while standing
+    (v_ref 0, no turn). No time passes on the first step after a reset (the training env's
+    reset path). Reads the twist_command term, so it must come after it."""
 
-    def __init__(self, v0, cadence0, stand_ramp, accel, **_):
+    def __init__(self, v0, cadence0, stand_ramp, accel, back_speed=0.0, **_):
         self.v0, self.cadence0 = float(v0), float(cadence0)
         self.stand_ramp, self.accel = float(stand_ramp), float(accel)
-        self.phase, self.v_ref, self.fresh = 0.0, 0.0, True
+        self.back_speed = float(back_speed)
+        self.reset(None, None)
 
     def reset(self, s, policy):
-        self.phase, self.v_ref, self.fresh = 0.0, 0.0, True
+        self.phase, self.v_ref, self.direction, self.fresh = 0.0, 0.0, 1.0, True
 
     def advance(self, want: float, turn: float, dt: float) -> None:
-        want = min(max(want, 0.0), self.v0)
+        want = min(max(want, -self.back_speed), self.v0)
         step = self.accel * dt
         self.v_ref += min(max(want - self.v_ref, -step), step)
-        v = min(max(self.v_ref, 0.0), self.v0)
+        if self.v_ref != 0.0:
+            self.direction = 1.0 if self.v_ref > 0 else -1.0
+        v = min(abs(self.v_ref), self.v0)
         rate = self.cadence0 * math.sqrt(max(v, self.stand_ramp) / self.v0)
-        if not (self.v_ref > 0 or turn != 0):
+        if not (v > 0 or turn != 0):
             rate = 0.0
-        self.phase = (self.phase + rate * dt) % 1.0
+        self.phase = (self.phase + self.direction * rate * dt) % 1.0
 
     def update(self, s, inp, policy):
         self.advance(float(policy.twist[0]), float(policy.twist[2]),

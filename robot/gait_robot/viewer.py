@@ -254,20 +254,25 @@ class Viewer:
     @staticmethod
     def speed_html(snap: dict | None) -> str:
         """The speed bar: green to the commanded speed, a dark tick at the set speed (q / e),
-        full width the top speed."""
+        full width the top speed (walking backwards: the top backwards speed)."""
         if snap is None or snap.get("max_speed") is None:
             v = setp = 0.0
-            top = 1.0
+            top, back = 1.0, 0.0
         else:
             v, setp, top = float(snap["twist"][0]), snap["set_speed"], snap["max_speed"]
-        frac = lambda x: f"{100.0 * min(max(x / top, 0.0), 1.0):.1f}%"
+            back = snap.get("max_back_speed") or 0.0
+
+        def frac(x):
+            full = back if x < 0 else top
+            return f"{100.0 * min(abs(x) / full, 1.0) if full > 0 else 0.0:.1f}%"
         bar = (f"<div style='position:relative;height:16px;border-radius:4px;"
                f"background:{BAR_TRACK};overflow:hidden'>"
                f"<div style='height:100%;width:{frac(v)};background:{BAR_GREEN}'></div>"
                f"<div style='position:absolute;top:0;bottom:0;left:{frac(setp)};width:2px;"
                f"margin-left:-1px;background:currentColor;opacity:0.7'></div></div>")
-        text = (f"<div style='{CELL}'><b style='color:{BAR_GREEN}'>{v:.2f} m/s</b>"
-                f" · set {setp:.2f} · max {top:.2f}</div>")
+        text = (f"<div style='{CELL}'><b style='color:{BAR_GREEN}'>{v:.2f} m/s"
+                f"{' back' if v < 0 else ''}</b> · set {setp:.2f} · max {top:.2f}"
+                f"{f' / back {back:.2f}' if back > 0 else ''}</div>")
         return f"<div style='{FONT}'>{text}{bar}</div>"
 
     def report(self, snap: dict) -> str:
@@ -423,7 +428,8 @@ def _speeds(policy) -> dict:
     tw = next((t for t in getattr(policy, "terms", {}).values()
                if isinstance(t, TwistCommand)), None)
     return {"set_speed": None if tw is None else tw.speed,
-            "max_speed": None if tw is None else tw.max_speed}
+            "max_speed": None if tw is None else tw.max_speed,
+            "max_back_speed": None if tw is None else tw.max_back_speed}
 
 
 def snapshot(s, ctl) -> dict:

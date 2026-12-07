@@ -99,7 +99,15 @@ def follows_speed(env: ManagerBasedRlEnv, command_name: str, std: float,
     Step 18 (test): with `relative_floor`, the error is scaled by the commanded speed (std
     becomes std * max(|command|, relative_floor)). At a fixed std of 0.5 m/s, standing still
     when told to walk 0.1 m/s kept 96 % of the reward, so the policies never walked slower
-    than ~0.15 m/s; scaled (floor 0.2), it keeps 37 %."""
+    than ~0.15 m/s; scaled (floor 0.2), it keeps 37 %.
+
+    Step 18b: only the forward error is scaled; sideways and vertical keep `std`. Scaling
+    all three made the reference's own sway / bounce velocity (~0.4 m/s for an 11 cm sway)
+    dominate the term (a penguin teacher earned 0.54 of 2 vs 1.51 unscaled), burying the
+    forward-speed signal it was meant to sharpen.
+
+    Step 19: walking backwards, the target's surge is the reversed reference's (negative
+    speed): the command is compared with the signed reference speed."""
     g = _gait(env, command_name)
     twist = env.command_manager.get_command(g.cfg.twist_command)
     h = g.travel_heading()
@@ -107,12 +115,13 @@ def follows_speed(env: ManagerBasedRlEnv, command_name: str, std: float,
     c, s = torch.cos(h), torch.sin(h)
     along, side = c * v[:, 0] + s * v[:, 1], -s * v[:, 0] + c * v[:, 1]
     ref = g.target["pelvis_lin_vel"]  # travel frame, includes the reference speed v_ref
-    want = torch.stack((twist[:, 0] + ref[:, 0] - g.v_ref, twist[:, 1] + ref[:, 1],
+    want = torch.stack((twist[:, 0] + ref[:, 0] - g.v_signed, twist[:, 1] + ref[:, 1],
                         ref[:, 2]), -1)
-    e = ((torch.stack((along, side, v[:, 2]), -1) - want) ** 2).sum(-1)
-    if relative_floor is not None:
-        std = std * twist[:, :2].norm(dim=-1).clamp(min=relative_floor)
-    return torch.exp(-e / std**2)
+    err2 = (torch.stack((along, side, v[:, 2]), -1) - want) ** 2
+    if relative_floor is None:
+        return torch.exp(-err2.sum(-1) / std**2)
+    fwd_std = std * twist[:, :2].norm(dim=-1).clamp(min=relative_floor)
+    return torch.exp(-err2[:, 0] / fwd_std**2 - err2[:, 1:].sum(-1) / std**2)
 
 
 def angular_momentum_vs_reference(env: ManagerBasedRlEnv, command_name: str,

@@ -1,7 +1,8 @@
 """The style locomotion task: mjlab's G1 flat velocity task, driven by a Gait Studio export.
 
 `env_cfg(reference)` builds the environment from the export (`.npz`):
-- commands: forward speed in [0, v0] and yaw rate in [-TURN_RATE, TURN_RATE] ("twist",
+- commands: forward speed in [-back_speed(v0), v0] (negative: backwards, step 19,
+  GAIT_BACKWARDS=0: forward only) and yaw rate in [-TURN_RATE, TURN_RATE] ("twist",
   velocity_command.py), with shares of standing-still, straight-walking and turn-in-place
   commands; and the "gait" reference (gait_command.py), whose phase the policy observes.
 - rewards: mjlab's gait-shaping terms (default pose, air time, foot clearance / swing
@@ -54,6 +55,16 @@ NUM_MINI_BATCHES = 8  # with NUM_ENVS: the mini-batch size of 4096 x 4 (rsl_rl d
 TURN_RATE = 0.5  # rad/s: yaw-rate commands in [-TURN_RATE, TURN_RATE]
 STANDING_SHARE = 0.2  # share of commands that are exactly 0 (stand still)
 SPEED_FLOOR = 0.2  # m/s: step 18, speed error scaled by max(|command|, this)
+# Step 19: backwards walking (the export with time reversed) up to this share of v0 ...
+BACK_FRACTION = 0.5
+BACK_MAX = 0.5  # m/s ... and at most this (backwards is slower and you can't see behind)
+
+
+def back_speed(v0: float) -> float:
+    """The fastest backwards speed for an export of top speed v0 (0: forward only)."""
+    if os.environ.get("GAIT_BACKWARDS", "1") == "0":
+        return 0.0
+    return round(min(BACK_FRACTION * v0, BACK_MAX), 3)
 FORWARD_SHARE = 0.2  # share of commands that walk straight (no turning)
 # mjlab gait-shaping terms: the style reference replaces them (added later, not edited in)
 GAIT_SHAPING = ("pose", "air_time", "foot_clearance", "foot_swing_height")
@@ -184,8 +195,9 @@ def env_cfg(reference: str | Path, play: bool = False) -> ManagerBasedRlEnvCfg:
     # mjlab's command, plus turning in place and speed / turn sliders for the browser viewer
     twist = StyleVelocityCommandCfg(**{f.name: getattr(base, f.name) for f in fields(base)})
     cfg.commands["twist"] = twist
+    v_back = back_speed(v0)
     twist.ranges = UniformVelocityCommandCfg.Ranges(
-        lin_vel_x=(0.0, v0), lin_vel_y=(0.0, 0.0), ang_vel_z=(-TURN_RATE, TURN_RATE),
+        lin_vel_x=(-v_back, v0), lin_vel_y=(0.0, 0.0), ang_vel_z=(-TURN_RATE, TURN_RATE),
         heading=None)
     twist.heading_command = False
     twist.rel_heading_envs = 0.0
@@ -196,7 +208,7 @@ def env_cfg(reference: str | Path, play: bool = False) -> ManagerBasedRlEnvCfg:
     # Step 2: the reference -- each robot's phase clock and target (after "twist": reads it),
     # and the phase as an observation (sin, cos) for the policy and the critic.
     cfg.commands["gait"] = GaitCommandCfg(reference=str(Path(reference).resolve()),
-                                          debug_vis=True)
+                                          debug_vis=True, back_speed=v_back)
     for group in ("actor", "critic"):
         cfg.observations[group].terms["gait_phase"] = ObservationTermCfg(
             func=mdp.generated_commands, params={"command_name": "gait"})

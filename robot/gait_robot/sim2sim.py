@@ -8,7 +8,8 @@ link -- with metrics per segment.
            pose; the band is lowered until the feet carry most of the weight; "policy"; the
            band is released
   drive    TIMELINE: stand, walk 0.3 / 0.6 m/s, turn left while walking, 0.85 m/s, stop,
-           turn right in place, stand (as keyboard keys: runtime.TwistCommand)
+           turn right in place, stand, walk backwards 0.20 m/s (step 19; an export without
+           a backwards range stands), stand (as keyboard keys: runtime.TwistCommand)
 
 Per segment (after SETTLE s): speed and yaw rate against the command, sideways drift,
 stance-foot slip, steps per second, the lowest pelvis height and falls. A foot counts as
@@ -38,8 +39,10 @@ TIMELINE = (  # (time s, key presses, held keys, segment)
     (57.0, (), (), "stop"),
     (62.0, (), ("d",), "turn in place right"),
     (70.0, (), (), "stand"),
+    (76.0, ("space",) + ("q",) * 4, ("w",), "walk back 0.20"),
+    (86.0, (), (), "stand"),
 )
-END = 76.0
+END = 92.0
 SETTLE = 3.0  # s after each change before a segment is measured
 FELL_Z = 0.5  # pelvis height (m) below which the robot has fallen
 DOWN_HEIGHT = 0.01  # m above its standing height: a foot still counts as down

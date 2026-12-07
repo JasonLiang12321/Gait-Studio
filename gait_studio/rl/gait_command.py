@@ -2,12 +2,17 @@
 
 Per robot, every step:
 
-    v_ref  <- the commanded forward speed, rate-limited to ACCEL m/s² (a speed change
-              eases in; the reference never jumps to another stride)
-    phase  <- (phase + cadence(v_ref) * dt) % 1          random at each episode start;
+    v_signed <- the commanded forward speed, rate-limited to ACCEL m/s² (a speed change
+              eases in; the reference never jumps to another stride); negative walks
+              backwards (down to -back_speed). v_ref = |v_signed|, direction = its sign.
+    phase  <- (phase + direction * cadence(v_ref) * dt) % 1   random at each episode start;
               held while standing (v_ref 0, no turn)
     target <- Reference.lookup(v_ref, phase)              joints, pelvis, key bodies
     ref_contact, contact_weight(v_ref), turn_in_place      for the style rewards
+
+Backwards (step 19): the same motion with time reversed -- the clock runs back through the
+cycle, so every pose and planted foot is the export's, and the target's velocities (pelvis,
+joints, angular momentum, torso rate) change sign.
 
 The command the policy observes is (sin 2π·phase, cos 2π·phase). It reads the speed /
 turn command ("twist"), so it must come after it in the command dict. With debug_vis on
@@ -35,6 +40,8 @@ ACCEL = 0.5  # m/s²: how fast the reference speed follows the command
 TURN_SPEED = 0.3  # m/s: below this a turn command counts as turning in place ...
 TURN_RATE = 0.2  # rad/s: ... fully from this yaw rate up
 _FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
+# target fields that are rates: negated when the clock runs backwards (step 19)
+_VELOCITY_FIELDS = ("pelvis_lin_vel", "pelvis_ang_vel", "joint_vel", "angmom", "torso_ang_vel")
 
 
 def _yaw_quat(yaw: torch.Tensor) -> torch.Tensor:
@@ -109,7 +116,9 @@ class GaitCommand(CommandTerm):
         self.robot = env.scene[cfg.entity_name]
         n = self.num_envs
         self.phase = torch.zeros(n, device=self.device)
-        self.v_ref = torch.zeros(n, device=self.device)
+        self.v_ref = torch.zeros(n, device=self.device)  # the reference speed, |v_signed|
+        self.v_signed = torch.zeros(n, device=self.device)  # negative: walking backwards
+        self.direction = torch.ones(n, device=self.device)  # +1 forward, -1 backwards
         self._dt: float | torch.Tensor = 0.0
         self.target: dict[str, torch.Tensor] = {}
         self.ref_contact = torch.zeros(n, 2, dtype=torch.bool, device=self.device)
@@ -139,19 +148,26 @@ class GaitCommand(CommandTerm):
         # point in the cycle, and the reference starts from standing, like the robot.
         self.phase[env_ids] = torch.rand(len(env_ids), device=self.device)
         self.v_ref[env_ids] = 0.0
+        self.v_signed[env_ids] = 0.0
+        self.direction[env_ids] = 1.0
 
     def _update_command(self, env_ids: torch.Tensor | None) -> None:
         twist = self._env.command_manager.get_command(self.cfg.twist_command)
         dt = 0.0 if env_ids is not None else self._dt  # reset path: no time passes
         if not isinstance(dt, torch.Tensor):
             dt = torch.full_like(self.v_ref, float(dt))
-        want = twist[:, 0].clamp(0.0, self.ref.v0)
+        want = twist[:, 0].clamp(-self.cfg.back_speed, self.ref.v0)
         step = ACCEL * dt
-        self.v_ref = self.v_ref + torch.maximum(torch.minimum(want - self.v_ref, step), -step)
+        self.v_signed = self.v_signed + torch.maximum(torch.minimum(want - self.v_signed, step),
+                                                      -step)
+        self.v_ref = self.v_signed.abs()
+        # (at 0 the last direction is kept: a turn in place doesn't flip the clock)
+        self.direction = torch.where(self.v_signed > 0, 1.0,
+                                     torch.where(self.v_signed < 0, -1.0, self.direction))
         rate = self.ref.cadence(self.v_ref)
         if self.cfg.hold_clock_when_standing:  # step 6: a still clock for a still robot
             rate = rate * ((self.v_ref > 0) | (twist[:, 2] != 0)).float()
-        self.phase = (self.phase + rate * dt) % 1.0
+        self.phase = (self.phase + self.direction * rate * dt) % 1.0
         slow = 1.0 - (self.v_ref / TURN_SPEED).clamp(max=1.0)
         self.turn_in_place = slow * (twist[:, 2].abs() / TURN_RATE).clamp(max=1.0)
         self._lookup()
@@ -175,6 +191,13 @@ class GaitCommand(CommandTerm):
                                            self.ref.contact_in_place(self.phase),
                                            self.ref_contact)
         self.contact_weight = self.ref.contact_weight(self.v_ref)
+        back = self.direction < 0
+        if back.any():  # time reversed: every velocity changes sign
+            for k in _VELOCITY_FIELDS:
+                if k in self.target:
+                    val = self.target[k]
+                    sgn = self.direction.reshape((-1,) + (1,) * (val.dim() - 1))
+                    self.target[k] = val * sgn
 
     def travel_heading(self) -> torch.Tensor:
         """(N,) the direction each robot travels: its pelvis heading minus the reference's
@@ -243,6 +266,9 @@ class GaitCommandCfg(CommandTermCfg):
     """Step 17: add the reference's own angular momentum to its table ("angmom" target),
     for trust_rewards.angular_momentum_vs_reference."""
     angmom_sensor: str = "robot/root_angmom"
+    back_speed: float = 0.0
+    """Step 19: the fastest backwards speed (m/s); 0: forward only. Backwards plays the
+    export with time reversed."""
 
     def build(self, env: ManagerBasedRlEnv) -> GaitCommand:
         return GaitCommand(self, env)

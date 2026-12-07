@@ -245,10 +245,17 @@ class step_timing:
         self.u_prev = torch.where(self.fresh[:, None], u, self.u_prev)
         self.fresh[:] = False
         lo = g.ref.liftoff_at(g.v_ref).float()  # (N,): slower steps stay down longer
-        moment = torch.stack((torch.zeros_like(lo), lo), -1)[:, None, :]  # (N, 1, 2) down, up
+        # step 19, backwards (the clock runs back): a foot lands at `lo` and lifts at 0
+        back = g.direction < 0
+        zero = torch.zeros_like(lo)
+        moment = torch.stack((torch.where(back, lo, zero), torch.where(back, zero, lo)),
+                             -1)[:, None, :]  # (N, 1, 2) down, up
         far = (moment + 0.5) % 1.0
-        # half a cycle from the moment: no event since the last check -> 0
-        crossed = ((u[..., None] - far) % 1.0) < ((self.u_prev[..., None] - far) % 1.0)
+        # half a cycle from the moment: no event since the last check -> 0 (crossed in the
+        # direction the clock runs)
+        d = g.direction[:, None, None]
+        crossed = ((d * (u[..., None] - far)) % 1.0) < ((d * (self.u_prev[..., None] - far))
+                                                         % 1.0)
         self.score = torch.where(crossed & ~self.seen, torch.zeros_like(self.score), self.score)
         self.seen &= ~crossed
         self.u_prev = u
@@ -331,7 +338,7 @@ class step_symmetry:
         self.prev = on.clone()
         self.phase_prev = torch.where(self.fresh, g.phase, self.phase_prev)
         self.fresh[:] = False
-        adv = (g.phase - self.phase_prev) % 1.0  # clock advance this step (< 0.5)
+        adv = (g.direction * (g.phase - self.phase_prev)) % 1.0  # clock advance (< 0.5)
         self.phase_prev = g.phase.clone()
         self.since += adv[:, None]
         other = self.since.flip(-1)  # since the other foot's touchdown

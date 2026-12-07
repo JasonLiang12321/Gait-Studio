@@ -63,7 +63,7 @@ class _StepClock:
         down = down & (self.air_s >= BOUNCE)  # a bounce is not a touchdown
         self.phase_prev = torch.where(self.fresh, g.phase, self.phase_prev)
         self.fresh[:] = False
-        adv = (g.phase - self.phase_prev) % 1.0
+        adv = (g.direction * (g.phase - self.phase_prev)) % 1.0  # (step 19: either way)
         self.phase_prev = g.phase.clone()
         twist = env.command_manager.get_command(g.cfg.twist_command)
         running = (g.v_ref > 0) | (twist[:, 2] != 0)

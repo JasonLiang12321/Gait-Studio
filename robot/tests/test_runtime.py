@@ -86,3 +86,41 @@ def test_gait_phase_holds_when_standing_and_ramps():
     ph.update(None, Input(), p)
     assert math.isclose(ph.v_ref, 0.01)  # 0.5 m/s² * 0.02 s
     assert math.isclose(ph.phase, math.sqrt(0.3) * 0.02)  # cadence at stand_ramp
+
+
+def test_twist_walks_backwards_only_when_trained():
+    p = _Policy()
+    old = TwistCommand(max_speed=0.5, max_turn=0.5)  # an export without max_back_speed
+    old.update(None, Input(presses=["q", "q"], held={"w"}), p)
+    assert old.speed == 0.0 and np.allclose(p.twist, [0, 0, 0])
+    tw = TwistCommand(max_speed=0.5, max_turn=0.5, max_back_speed=0.12)
+    tw.update(None, Input(presses=["q", "down", "q"], held={"w"}), p)  # -0.15 -> clamped
+    assert tw.speed == -0.12 and np.allclose(p.twist, [-0.12, 0, 0])
+    tw.update(None, Input(stick=(-0.5, 0.0)), p)  # stick back: the backwards range
+    assert np.allclose(p.twist, [-0.06, 0, 0])
+    tw.update(None, Input(stick=(0.5, 0.0)), p)
+    assert np.allclose(p.twist, [0.25, 0, 0])
+
+
+def test_gait_phase_runs_backwards():
+    p = _Policy()
+    ph = GaitPhase(v0=1.0, cadence0=1.0, stand_ramp=0.3, accel=0.5, back_speed=0.4)
+    ph.update(None, Input(), p)
+    p.twist[:] = (-1.0, 0, 0)  # clamped to -0.4
+    for _ in range(100):
+        ph.update(None, Input(), p)
+    assert math.isclose(ph.v_ref, -0.4, abs_tol=1e-9) and ph.direction == -1.0
+    before = ph.phase
+    ph.update(None, Input(), p)
+    assert math.isclose((before - ph.phase) % 1.0, math.sqrt(0.4) * 0.02)  # back at cadence
+    p.twist[:] = (0.0, 0, 0)
+    for _ in range(100):
+        ph.update(None, Input(), p)
+    held = ph.phase
+    ph.update(None, Input(), p)
+    assert ph.v_ref == 0.0 and ph.phase == held  # stopped: the clock holds
+    no_back = GaitPhase(v0=1.0, cadence0=1.0, stand_ramp=0.3, accel=0.5)  # older export
+    p.twist[:] = (-1.0, 0, 0)
+    for _ in range(10):
+        no_back.update(None, Input(), p)
+    assert no_back.v_ref == 0.0 and no_back.phase == 0.0

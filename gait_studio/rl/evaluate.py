@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from dataclasses import asdict
 from pathlib import Path
 
@@ -42,10 +43,13 @@ WARMUP_S = 3.0
 SECONDS = 10.0
 
 
-def commands(v0: float) -> list[tuple[str, float, float]]:
+def commands(v0: float, back: float = 0.0) -> list[tuple[str, float, float]]:
     bands = [round(v, 3) for v in (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8) if v < v0 - 0.02]
     out = [("stand", 0.0, 0.0)]
     out += [("walk", v, 0.0) for v in [*bands, round(v0, 3)]]
+    if back > 0:  # step 19: walking backwards (speeds negative)
+        back_bands = [v for v in (0.1, 0.2, 0.3, 0.4) if v < back - 0.02]
+        out += [("walk back", -v, 0.0) for v in [*back_bands, round(back, 3)]]
     out += [("walk+turn", round(0.6 * v0, 3), w) for w in (0.5, -0.5)]
     out += [("turn in place", 0.0, w) for w in (0.5, -0.5)]
     return out
@@ -69,12 +73,12 @@ def evaluate(reference: Path, checkpoint: Path, robots: int = 16, seconds: float
     from mjlab.utils.lab_api.math import quat_apply_inverse
 
     from gait_studio.rl.style_rewards import LEG_JOINTS, UPPER_JOINTS
-    from gait_studio.rl.task import register
+    from gait_studio.rl.task import back_speed, register
 
     device = device or ("cuda:0" if torch.cuda.is_available() else "cpu")
     task = register(reference)
     v0 = float(np.load(reference)["v0"])
-    cmds = commands(v0)
+    cmds = commands(v0, back_speed(v0))
     cfg = load_env_cfg(task, play=True)
     cfg.scene.num_envs = robots * len(cmds)
     cfg.events.pop("push_robot", None)
@@ -152,7 +156,12 @@ def evaluate(reference: Path, checkpoint: Path, robots: int = 16, seconds: float
         speed = d.site_lin_vel_w[:, sites, :2].norm(dim=-1)
         cur_slide += speed * on * env.step_dt
         cur_late += on * (u >= g.ref.liftoff_at(g.v_ref).float()[:, None]).float() * env.step_dt
-        done = (u < u_prev) & (dones[:, None] == 0)  # that foot's reference touched down
+        # that foot's reference touched down: the clock wrapped (forward), or ran back past
+        # liftoff (backwards: the reversed swing ends there)
+        lo = g.ref.liftoff_at(g.v_ref).float()[:, None]
+        back = (g.direction < 0)[:, None]
+        landed = torch.where(back, (u_prev >= lo) & (u < lo), u < u_prev)
+        done = landed & (dones[:, None] == 0)
         fresh = dones[:, None].bool().expand_as(done)
         step_n += done.float().sum(-1)
         slide_sum += (cur_slide * done).sum(-1)
@@ -166,7 +175,7 @@ def evaluate(reference: Path, checkpoint: Path, robots: int = 16, seconds: float
     for i, (kind, v, w) in enumerate(cmds):
         s = slice(i * robots, (i + 1) * robots)
         m = {k: float(a[s].mean() / n) for k, a in acc.items()}
-        straight = kind in ("stand", "walk")
+        straight = kind in ("stand", "walk", "walk back")
         rows.append({
             "command": kind, "speed_cmd": v, "turn_cmd": w,
             "speed": round(m["vx"], 3), "turn": round(m["wz"], 3),
@@ -230,7 +239,11 @@ def main() -> None:
     ap.add_argument("--robots", type=int, default=16, help="robots per command")
     ap.add_argument("--seconds", type=float, default=SECONDS)
     ap.add_argument("--device", default=None)
+    ap.add_argument("--forward-only", action="store_true",
+                    help="no backwards commands: a policy trained before step 19")
     a = ap.parse_args()
+    if a.forward_only:
+        os.environ["GAIT_BACKWARDS"] = "0"
     ckpt = a.checkpoint or latest_checkpoint(a.reference)
     rows = evaluate(a.reference, ckpt, a.robots, a.seconds, a.device)
     print(f"\n{ckpt}\n")
