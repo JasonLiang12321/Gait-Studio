@@ -120,8 +120,12 @@ STYLE_REWARDS = {
     "style_bodies_legs": ("body_pos", 1.0, {"group": "legs", "std": 0.1}),  # m
     "style_bodies_upper": ("body_pos", 0.5, {"group": "upper", "std": 0.1}),  # m
     "style_pelvis_height": ("pelvis_height", 0.5, {"std": 0.05}),  # m
-    "style_pelvis_tilt": ("pelvis_tilt", 0.5, {"std": 0.2}),  # gravity-vector difference
+    "style_pelvis_tilt": ("pelvis_tilt", 0.5, {"std": float(os.environ.get(
+        "GAIT_PELVIS_TILT_STD", "0.2"))}),  # gravity-vector difference
     # (step 10: the strict tilt twin is gone -- pelvis tilt is part of balancing: loose)
+    # step 21 (a test, fine-tuning): GAIT_PELVIS_TILT_STD=0.1. The waist joints are matched
+    # but the pelvis rolls ~4.5 deg against them (penguin at 0.8 m/s), so the torso's real
+    # lean is 40 % short; at 0.2 that pelvis roll cost ~8 % of this term
     # step 8: the export's step timing is a main term (0.5 -> 2.0, as speed / turn tracking),
     # counted fully from 0.05 m/s and when standing (both feet down); ground and air time
     # weigh equally (standing still scored 60% of a walk's timing, double-time stepping 85%)

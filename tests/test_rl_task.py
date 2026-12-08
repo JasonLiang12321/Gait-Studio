@@ -289,6 +289,7 @@ class _Box:
 
 
 def test_keyboard_drives_speed_and_turn():
+    """E / Q (and the arrows) set a speed magnitude; W held walks forward at it."""
     from gait_studio.rl.teleop import KeyboardDriver
     en, sp, tu = _Box(False), _Box(0.0), _Box(0.0)
     k = KeyboardDriver(en, sp, tu, max_speed=0.853, turn_rate=0.5)
@@ -297,13 +298,17 @@ def test_keyboard_drives_speed_and_turn():
     def key(name, state="down"):
         k.message(f"gs-key {next(seq)} {name}:{state}")
 
-    key("up")
-    assert en.value and sp.value == 0.05 and tu.value == 0.0  # a key takes over
+    key("faster")
+    assert en.value and sp.value == 0.0 and k.set_speed == 0.05  # set, not walking yet
+    key("fwd")
+    assert sp.value == 0.05 and tu.value == 0.0
     for _ in range(30):
-        key("up")
+        key("faster")
     assert sp.value == 0.853  # capped at the export's top speed
-    key("down")
+    key("slower")
     assert sp.value == pytest.approx(0.803)
+    key("fwd", "up")
+    assert sp.value == 0.0 and k.set_speed == pytest.approx(0.803)  # let go: stand, kept
     key("left")
     assert tu.value == 0.5
     key("right")
@@ -313,17 +318,19 @@ def test_keyboard_drives_speed_and_turn():
     key("right", "up")
     assert tu.value == 0.0
     key("left")
+    key("fwd")
     key("stop")
-    assert sp.value == 0.0 and tu.value == 0.0  # Space: stand still
+    assert sp.value == 0.0 and tu.value == 0.0 and k.set_speed == 0.0  # Space
     for _ in range(3):
-        key("down")
-    assert sp.value == 0.0  # never below 0
-    k.message("gs-key 1 up:down")  # stale
+        key("slower")
+    assert k.set_speed == 0.0  # never below 0
+    k.message("gs-key 1 faster:down")  # stale
     k.message("garbled")
-    assert sp.value == 0.0
+    assert k.set_speed == 0.0
     # a batch: three quick taps (down / up each) arrive in one message
-    k.message(f"gs-key {next(seq)} up:down up:up up:down up:up up:down up:up")
-    assert sp.value == pytest.approx(0.15)
+    k.message(f"gs-key {next(seq)} faster:down faster:up faster:down faster:up "
+              "faster:down faster:up")
+    assert k.set_speed == pytest.approx(0.15)
 
 
 def test_teleop_play_config(reference):
@@ -1336,10 +1343,19 @@ def test_step19_eval_and_keyboard_go_backwards():
     assert [v for k, v, _ in c if k == "walk back"] == [-0.1, -0.2, -0.3, -0.35]
     assert not [k for k, _, _ in commands(0.853) if k == "walk back"]
     en, sp, tu = _Box(False), _Box(0.0), _Box(0.0)
-    k = KeyboardDriver(en, sp, tu, max_speed=0.853, turn_rate=0.5, min_speed=-0.35)
-    for i in range(1, 12):
-        k.message(f"gs-key {i} down:down")
-    assert sp.value == -0.35  # capped at the backwards range
+    note = _Box("")
+    k = KeyboardDriver(en, sp, tu, max_speed=0.853, turn_rate=0.5, min_speed=-0.35,
+                       note=note)
+    note.content = ""
+    for i in range(1, 7):
+        k.message(f"gs-key {i} faster:down")
+    k.message("gs-key 7 back:down")  # S held: backwards at the set speed
+    assert sp.value == -0.3 and not k.back_capped and not note.content
+    for i in range(8, 12):
+        k.message(f"gs-key {i} faster:down")
+    assert sp.value == -0.35 and k.back_capped and "BACK CAP 0.35" in note.content
+    k.message("gs-key 12 back:up fwd:down")  # forward: the full set speed, no cap
+    assert sp.value == pytest.approx(0.5) and not k.back_capped and not note.content
     k.message("gs-key 20 stop:down")
     assert sp.value == 0.0
 
