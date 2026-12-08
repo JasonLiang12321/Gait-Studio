@@ -15,8 +15,9 @@ it, and whether the inputs look sane -- in the browser (http://localhost:8091).
 - Checks: tilt, gyro, joints in range, the size of the policy's action, how far its target
   is from the measured pose, late / stale steps, whether "policy" would start now and the
   guard's last trip (runtime.Controller) -- green, orange, red.
-- Controls: the same as the keys (Init / Policy / Damp, walk, set speed, turn), and a
-  green speed bar: the commanded speed, a tick at the set speed, full width the top speed.
+- Controls: the same as the keys (Init / Policy / Damp, walk / walk back, set speed, turn),
+  and a green speed bar: the commanded speed, a tick at the set speed, full width the top
+  speed; orange, with "BACK CAP", when walking backwards is held at max_back_speed.
 
 The robot does not know where it is: the pelvis is drawn over the origin, its height set so
 the lowest foot touches the floor (on the gantry it is drawn standing). Plain viser (not
@@ -41,7 +42,8 @@ from gait_robot.runtime import (GUARD_SPEED, PERF_KEYS, PERF_WINDOW, Input, Twis
 VIEW_HZ = 20
 FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
 TURNS = {"left": {"left"}, "straight": set(), "right": {"right"}}
-WALK = {"stop": set(), "walk": {"w"}}  # the Walk buttons: as holding w (or not)
+WALK = {"stop": set(), "walk": {"w"}, "back": {"s"}}  # the Walk buttons: as holding w / s
+BAR_CAP = "#d9822b"  # the backwards cap reached
 BAR_GREEN, BAR_TRACK = "#2e9e44", "rgba(128,128,128,0.25)"
 GHOST_RGB, GHOST_OPACITY = (60, 140, 255), 0.35
 ARROW_RGB, ARROW_LENGTH = (255, 110, 0), 0.5  # m
@@ -265,25 +267,34 @@ class Viewer:
     @staticmethod
     def speed_html(snap: dict | None) -> str:
         """The speed bar: green to the commanded speed, a dark tick at the set speed (q / e),
-        full width the top speed (walking backwards: the top backwards speed)."""
+        full width the top speed (walking backwards: the top backwards speed); orange with a
+        BACK CAP note while walking backwards is held at that cap (the set speed or the
+        stick asks for more)."""
+        capped = False
         if snap is None or snap.get("max_speed") is None:
             v = setp = 0.0
             top, back = 1.0, 0.0
         else:
             v, setp, top = float(snap["twist"][0]), snap["set_speed"], snap["max_speed"]
             back = snap.get("max_back_speed") or 0.0
+            capped = bool(snap.get("back_capped"))
+            if v < 0:
+                setp = -setp  # the tick on the backwards side
 
         def frac(x):
             full = back if x < 0 else top
             return f"{100.0 * min(abs(x) / full, 1.0) if full > 0 else 0.0:.1f}%"
         bar = (f"<div style='position:relative;height:16px;border-radius:4px;"
                f"background:{BAR_TRACK};overflow:hidden'>"
-               f"<div style='height:100%;width:{frac(v)};background:{BAR_GREEN}'></div>"
+               f"<div style='height:100%;width:{frac(v)};"
+               f"background:{BAR_CAP if capped else BAR_GREEN}'></div>"
                f"<div style='position:absolute;top:0;bottom:0;left:{frac(setp)};width:2px;"
                f"margin-left:-1px;background:currentColor;opacity:0.7'></div></div>")
-        text = (f"<div style='{CELL}'><b style='color:{BAR_GREEN}'>{v:.2f} m/s"
-                f"{' back' if v < 0 else ''}</b> · set {setp:.2f} · max {top:.2f}"
-                f"{f' / back {back:.2f}' if back > 0 else ''}</div>")
+        cap = (f" · <b style='color:{BAR_CAP}'>BACK CAP {back:.2f}</b>" if capped and back > 0
+               else f" · <b style='color:{BAR_CAP}'>NO BACKWARDS</b>" if capped else "")
+        text = (f"<div style='{CELL}'><b style='color:{BAR_CAP if capped else BAR_GREEN}'>"
+                f"{v:.2f} m/s{' back' if v < 0 else ''}</b> · set {abs(setp):.2f} · max "
+                f"{top:.2f}{f' / back {back:.2f}' if back > 0 else ''}{cap}</div>")
         return f"<div style='{FONT}'>{text}{bar}</div>"
 
     def report(self, snap: dict) -> str:
@@ -357,7 +368,7 @@ class Viewer:
                 b.on_click(lambda _, mode=mode: self._set(mode=mode))
         with gui.add_folder("Command" + (" (the remote's sticks win)" if remote else "")):
             self.speed_bar = gui.add_html(self.speed_html(None))
-            walk = gui.add_button_group("Walk (w)", tuple(WALK))
+            walk = gui.add_button_group("Walk (w / back: s)", tuple(WALK))
             walk.on_click(lambda e: self._set(walk=e.target.value))
             speed = gui.add_button_group("Set speed (q / e)", ("-", "0", "+"))
             speed.on_click(lambda e: self._set(press={"-": "q", "0": "space",
@@ -440,7 +451,8 @@ def _speeds(policy) -> dict:
                if isinstance(t, TwistCommand)), None)
     return {"set_speed": None if tw is None else tw.speed,
             "max_speed": None if tw is None else tw.max_speed,
-            "max_back_speed": None if tw is None else tw.max_back_speed}
+            "max_back_speed": None if tw is None else tw.max_back_speed,
+            "back_capped": False if tw is None else tw.back_capped}
 
 
 def snapshot(s, ctl) -> dict:

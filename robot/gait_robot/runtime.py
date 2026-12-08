@@ -151,25 +151,30 @@ class ActionHistory(_History):
 class TwistCommand:
     """(forward speed, 0, yaw rate), clamped to the trained range: -max_back_speed (walking
     backwards, a policy trained with it; 0 in older exports) to max_speed.
-    Keys: e / up and q / down step the set speed by SPEED_STEP (kept, also across mode
-    changes; below 0 it walks backwards); w held walks at it, released stops; space sets it
-    to 0; left / a and right / d turn while held. A joystick: left stick forward / back is
-    the speed (proportional), right stick sideways turns."""
+    Keys: e / up and q / down step the set speed -- a magnitude, 0 .. max_speed -- by
+    SPEED_STEP (kept, also across mode changes); w held walks forward at it, s held walks
+    backwards at it (capped at max_back_speed: `back_capped`), neither (or both) stands;
+    space sets it to 0; left / a and right / d turn while held. A joystick: left stick
+    forward / back is the speed (proportional), right stick sideways turns."""
 
     def __init__(self, max_speed, max_turn, max_back_speed=0.0, **_):
         self.max_speed, self.max_turn = float(max_speed), float(max_turn)
         self.max_back_speed = float(max_back_speed)
-        self.speed = 0.0
+        self.speed = 0.0  # the set speed (magnitude)
+        self.back_capped = False  # asked to walk backwards at or past max_back_speed
         self.cmd = np.zeros(3)
 
-    def reset(self, s, policy):  # the set speed is kept: nothing moves until w is held
+    def reset(self, s, policy):  # the set speed is kept: nothing moves until w / s is held
         self.cmd[:] = 0.0
+        self.back_capped = False
 
     def update(self, s, inp: Input, policy):
         if inp.stick is not None:
             dz = lambda x: 0.0 if abs(x) < STICK_DEADZONE else x
             x = dz(inp.stick[0])
-            v = x * (self.max_speed if x >= 0 else self.max_back_speed)
+            want = x * (self.max_speed if x >= 0 else self.max_back_speed)
+            if x < 0 and self.max_back_speed <= 0:
+                want = -1.0  # pushed back, no backwards: at the cap (0)
             w = -dz(inp.stick[1]) * self.max_turn
         else:
             for k in inp.presses:
@@ -179,10 +184,12 @@ class TwistCommand:
                     self.speed -= SPEED_STEP
                 elif k == "space":
                     self.speed = 0.0
-            self.speed = min(max(round(self.speed, 6), -self.max_back_speed), self.max_speed)
+            self.speed = min(max(round(self.speed, 6), 0.0), self.max_speed)
             turn = (bool({"left", "a"} & inp.held)) - (bool({"right", "d"} & inp.held))
-            v, w = self.speed * ("w" in inp.held), turn * self.max_turn
-        self.cmd[:] = (min(max(v, -self.max_back_speed), self.max_speed), 0.0,
+            drive = ("w" in inp.held) - ("s" in inp.held)
+            want, w = self.speed * drive, turn * self.max_turn
+        self.back_capped = want < 0 and -want >= self.max_back_speed - 1e-9
+        self.cmd[:] = (min(max(want, -self.max_back_speed), self.max_speed), 0.0,
                        min(max(w, -self.max_turn), self.max_turn))
         policy.twist = self.cmd.copy()
 
@@ -205,12 +212,15 @@ class GaitPhase:
         self.reset(None, None)
 
     def reset(self, s, policy):
-        self.phase, self.v_ref, self.direction, self.fresh = 0.0, 0.0, 1.0, True
+        self.phase, self.v_ref, self.direction, self.fresh = 0.0, np.float32(0.0), 1.0, True
 
     def advance(self, want: float, turn: float, dt: float) -> None:
-        want = min(max(want, -self.back_speed), self.v0)
-        step = self.accel * dt
-        self.v_ref += min(max(want - self.v_ref, -step), step)
+        # float32, as training's tensors: easing from -0.4 to 0 in 0.01 steps lands exactly
+        # on 0 in float64 but a hair short in float32, one more clock step in training
+        f = np.float32
+        want = f(min(max(want, -self.back_speed), self.v0))
+        step = f(self.accel) * f(dt)
+        self.v_ref = f(self.v_ref + np.clip(want - f(self.v_ref), -step, step))
         if self.v_ref != 0.0:
             self.direction = 1.0 if self.v_ref > 0 else -1.0
         v = min(abs(self.v_ref), self.v0)

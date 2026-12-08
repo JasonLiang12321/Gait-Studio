@@ -25,10 +25,10 @@ from urllib.parse import parse_qs, urlparse
 KEY_PORT = 8092  # gait-robot's: its viewer's port (8091) + 1
 HEARTBEAT = 0.1  # s between the page's held-key updates
 KEY_TIMEOUT = 0.5  # s without one: that tab holds nothing
-HELD_KEYS = ("w", "a", "d", "left", "right")  # count while down
+HELD_KEYS = ("w", "s", "a", "d", "left", "right")  # count while down
 PRESS_KEYS = ("q", "e", "up", "down", "space", "i", "m", "o")  # once per press
 # KeyboardEvent.code -> our key names (the terminal's: robot.Keyboard)
-CODES = {"KeyW": "w", "KeyA": "a", "KeyD": "d", "KeyQ": "q", "KeyE": "e",
+CODES = {"KeyW": "w", "KeyS": "s", "KeyA": "a", "KeyD": "d", "KeyQ": "q", "KeyE": "e",
          "ArrowUp": "up", "ArrowDown": "down", "ArrowLeft": "left", "ArrowRight": "right",
          "Space": "space", "KeyI": "i", "KeyM": "m", "KeyO": "o"}
 
@@ -172,7 +172,8 @@ def add_teleop(server, port: int, label: str = "Keyboard teleop in the browser")
         _messages.RunJavascriptMessage(source=src))
     run(page_script(port))
     box = server.gui.add_checkbox(label, initial_value=False,
-                                  hint="w walk (held) · q / e set speed · a / d turn · "
+                                  hint="w walk / s walk back (held) · q / e set speed · "
+                                       "a / d turn · "
                                        "space set speed 0 · i / m / o modes")
     box.on_update(lambda e: run(toggle_script(e.target.value)))
     return box

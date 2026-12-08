@@ -47,6 +47,7 @@ from gait_robot.runtime import Controller, DeployPolicy, GaitPhase, Input, Twist
 BUTTON_MODES = {"A": "init", "R1": "policy", "R2": "damp"}
 KEY_MODES = {"i": "init", "m": "policy", "o": "damp"}  # ~/sim2real's, m as tracking.py
 TURN_KEYS = {"a", "d", "left", "right"}
+DRIVE_KEYS = {"w", "s"}  # held: walk forward / backwards at the set speed
 VIEWER_PORT = 8091  # (gait-robot-sim's viewer is on 8090)
 
 
@@ -80,8 +81,8 @@ class Keyboard:
     characters keep coming: HOLD_FIRST s after the first (the terminal's auto-repeat
     delay), HOLD_REPEAT s once repeating. ~/sim2real's mode keys (i, ], o).
 
-    w (walk) stays held while a turn key repeats after it: the terminal repeats only the
-    newest key, so w + a would otherwise read as a alone."""
+    w (walk) and s (walk backwards) stay held while a turn key repeats after them: the
+    terminal repeats only the newest key, so w + a would otherwise read as a alone."""
 
     HOLD_FIRST, HOLD_REPEAT = 0.6, 0.15
     ARROWS: ClassVar[dict[str, str]] = {"A": "up", "B": "down", "C": "right", "D": "left"}
@@ -92,7 +93,7 @@ class Keyboard:
         self.mode_key = ""
         self.presses: list[str] = []
         self._seen: dict[str, tuple[float, int]] = {}  # key -> (last time, count)
-        self._walking = False  # w held, or a turn key held since it was
+        self._drive: set[str] = set()  # w / s held, or a turn key held since they were
         self._stop = threading.Event()
         self._saved = None
         if listen:
@@ -157,9 +158,12 @@ class Keyboard:
 
     def __call__(self, t: float):
         held = self.held()
-        self._walking = "w" in held or (self._walking and bool(TURN_KEYS & held))
-        if self._walking:
-            held.add("w")
+        drive = DRIVE_KEYS & held
+        if drive:
+            self._drive = drive
+        elif not TURN_KEYS & held:
+            self._drive = set()
+        held |= self._drive
         with self._lock:
             mode, self.mode = self.mode, None
             presses, self.presses = self.presses, []
@@ -202,9 +206,10 @@ def policy_status(ctl: Controller, tw: TwistCommand | None, clock: GaitPhase | N
     the set / top speeds (its speed bar) and the gait clock (its reference ghost)."""
     out = {"mode": ctl.mode, "twist": [float(x) for x in ctl.policy.twist]}
     if tw is not None:
-        out.update(set_speed=tw.speed, max_speed=tw.max_speed, max_back_speed=tw.max_back_speed)
+        out.update(set_speed=tw.speed, max_speed=tw.max_speed, max_back_speed=tw.max_back_speed,
+                   back_capped=tw.back_capped)
     if clock is not None:
-        out.update(phase=clock.phase, v_ref=clock.v_ref, direction=clock.direction)
+        out.update(phase=clock.phase, v_ref=float(clock.v_ref), direction=clock.direction)
     return out
 
 
@@ -267,18 +272,23 @@ def main() -> None:
         if publish is not None:
             publish(policy_status(c, tw, clock))
         setp = round(tw.speed, 2) if tw is not None else 0.0
-        cmd = (round(float(pol.twist[0]), 2), round(float(pol.twist[2]), 2), setp)
+        capped = tw is not None and tw.back_capped
+        cmd = (round(float(pol.twist[0]), 2), round(float(pol.twist[2]), 2), setp, capped)
         if cmd != shown[0] and t - shown[1] >= 0.1:  # changes, at most 10 a second
             shown[:] = [cmd, t]
+            cap = ""
+            if capped:
+                cap = (f"  << BACK CAP {tw.max_back_speed:.2f} m/s" if tw.max_back_speed > 0
+                       else "  << NO BACKWARDS (policy trained forward only)")
             print(f"t={t:6.1f}s  speed {cmd[0]:.2f} m/s (set {setp:.2f})"
-                  f"  turn {cmd[1]:+.2f} rad/s\r")
+                  f"  turn {cmd[1]:+.2f} rad/s{cap}\r")
         if t - last_print[0] >= 5.0:
             last_print[0] = t
             print(f"t={t:6.1f}s  {status(c)}\r")
 
     keys = ("A init, R1 policy, R2 damp (stop), B speed 0" if a.remote else
-            "i init, m policy, o damp (stop), w walk (held), q/e set speed, a/d turn, "
-            "space set speed 0")
+            "i init, m policy, o damp (stop), w walk / s walk back (held), q/e set speed, "
+            "a/d turn, space set speed 0")
     print(f"motors damping. {keys}. Ctrl-C quits (motors zero: limp).\r")
     s_last = [None]
     try:

@@ -39,7 +39,7 @@ TIMELINE = (  # (time s, key presses, held keys, segment)
     (57.0, (), (), "stop"),
     (62.0, (), ("d",), "turn in place right"),
     (70.0, (), (), "stand"),
-    (76.0, ("space",) + ("q",) * 4, ("w",), "walk back 0.20"),
+    (76.0, ("space",) + ("e",) * 4, ("s",), "walk back 0.20"),
     (86.0, (), (), "stand"),
 )
 END = 92.0

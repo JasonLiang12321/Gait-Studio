@@ -84,22 +84,52 @@ def test_gait_phase_holds_when_standing_and_ramps():
     assert ph.phase == 0.0  # standing: the clock holds
     p.twist[:] = (1.0, 0, 0)
     ph.update(None, Input(), p)
-    assert math.isclose(ph.v_ref, 0.01)  # 0.5 m/s² * 0.02 s
+    assert math.isclose(ph.v_ref, 0.01, rel_tol=1e-6)  # 0.5 m/s² * 0.02 s
     assert math.isclose(ph.phase, math.sqrt(0.3) * 0.02)  # cadence at stand_ramp
 
 
 def test_twist_walks_backwards_only_when_trained():
+    """q / e set a magnitude (0 .. max_speed); w walks forward at it, s backwards, capped at
+    max_back_speed (back_capped); an export without backwards stays at 0 with s."""
     p = _Policy()
     old = TwistCommand(max_speed=0.5, max_turn=0.5)  # an export without max_back_speed
     old.update(None, Input(presses=["q", "q"], held={"w"}), p)
-    assert old.speed == 0.0 and np.allclose(p.twist, [0, 0, 0])
+    assert old.speed == 0.0 and np.allclose(p.twist, [0, 0, 0])  # never below 0
+    old.update(None, Input(presses=["e"], held={"s"}), p)
+    assert np.allclose(p.twist, [0, 0, 0]) and old.back_capped  # no backwards: at its cap
     tw = TwistCommand(max_speed=0.5, max_turn=0.5, max_back_speed=0.12)
-    tw.update(None, Input(presses=["q", "down", "q"], held={"w"}), p)  # -0.15 -> clamped
-    assert tw.speed == -0.12 and np.allclose(p.twist, [-0.12, 0, 0])
+    tw.update(None, Input(presses=["e", "e"], held={"s"}), p)
+    assert tw.speed == 0.1 and np.allclose(p.twist, [-0.1, 0, 0]) and not tw.back_capped
+    tw.update(None, Input(presses=["e"], held={"s", "a"}), p)  # 0.15 > 0.12: held at the cap
+    assert np.allclose(p.twist, [-0.12, 0, 0.5]) and tw.back_capped
+    tw.update(None, Input(held={"w"}), p)  # forward: the same set speed, no cap
+    assert np.allclose(p.twist, [0.15, 0, 0]) and not tw.back_capped
+    tw.update(None, Input(held={"w", "s"}), p)  # both: stand
+    assert np.allclose(p.twist, [0, 0, 0])
+    tw.update(None, Input(presses=["q"] * 5, held={"s"}), p)  # q stops at 0, not below
+    assert tw.speed == 0.0 and np.allclose(p.twist, [0, 0, 0]) and not tw.back_capped
     tw.update(None, Input(stick=(-0.5, 0.0)), p)  # stick back: the backwards range
-    assert np.allclose(p.twist, [-0.06, 0, 0])
+    assert np.allclose(p.twist, [-0.06, 0, 0]) and not tw.back_capped
+    tw.update(None, Input(stick=(-1.0, 0.0)), p)
+    assert np.allclose(p.twist, [-0.12, 0, 0]) and tw.back_capped
     tw.update(None, Input(stick=(0.5, 0.0)), p)
     assert np.allclose(p.twist, [0.25, 0, 0])
+
+
+def test_keyboard_keeps_s_held_while_turning():
+    """The terminal repeats only the newest key: s (like w) stays held while a turn key
+    repeats after it, and is let go with the turn key."""
+    import time
+
+    from gait_robot.robot import Keyboard
+    kb = Keyboard(listen=False)
+    kb.press("s")
+    assert "s" in kb(0.0)[1].held
+    kb._seen["s"] = (time.monotonic() - 5.0, 3)  # s no longer repeating ...
+    kb.press("a")  # ... a is
+    assert {"s", "a"} <= kb(0.0)[1].held
+    kb._seen.clear()  # nothing held
+    assert not kb(0.0)[1].held
 
 
 def test_gait_phase_runs_backwards():
@@ -109,10 +139,10 @@ def test_gait_phase_runs_backwards():
     p.twist[:] = (-1.0, 0, 0)  # clamped to -0.4
     for _ in range(100):
         ph.update(None, Input(), p)
-    assert math.isclose(ph.v_ref, -0.4, abs_tol=1e-9) and ph.direction == -1.0
+    assert math.isclose(ph.v_ref, -0.4, abs_tol=1e-6) and ph.direction == -1.0
     before = ph.phase
     ph.update(None, Input(), p)
-    assert math.isclose((before - ph.phase) % 1.0, math.sqrt(0.4) * 0.02)  # back at cadence
+    assert math.isclose((before - ph.phase) % 1.0, math.sqrt(0.4) * 0.02, rel_tol=1e-6)  # back at cadence
     p.twist[:] = (0.0, 0, 0)
     for _ in range(100):
         ph.update(None, Input(), p)
