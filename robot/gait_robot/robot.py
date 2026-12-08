@@ -42,7 +42,7 @@ from typing import ClassVar
 
 import numpy as np
 
-from gait_robot.runtime import Controller, DeployPolicy, Input, TwistCommand, run
+from gait_robot.runtime import Controller, DeployPolicy, GaitPhase, Input, TwistCommand, run
 
 BUTTON_MODES = {"A": "init", "R1": "policy", "R2": "damp"}
 KEY_MODES = {"i": "init", "m": "policy", "o": "damp"}  # ~/sim2real's, m as tracking.py
@@ -197,6 +197,17 @@ class Events:
         return mode, Input(presses=presses, held=held, stick=stick), src
 
 
+def policy_status(ctl: Controller, tw: TwistCommand | None, clock: GaitPhase | None) -> dict:
+    """What gait-robot-sim's viewer shows beside the robot (link.policy_status): the command,
+    the set / top speeds (its speed bar) and the gait clock (its reference ghost)."""
+    out = {"mode": ctl.mode, "twist": [float(x) for x in ctl.policy.twist]}
+    if tw is not None:
+        out.update(set_speed=tw.speed, max_speed=tw.max_speed, max_back_speed=tw.max_back_speed)
+    if clock is not None:
+        out.update(phase=clock.phase, v_ref=clock.v_ref, direction=clock.direction)
+    return out
+
+
 def status(ctl: Controller) -> str:
     mode = "policy (ramping)" if ctl.mode == "policy" and ctl.ramp > 0 else ctl.mode
     v, w = ctl.policy.twist[0], ctl.policy.twist[2]
@@ -244,6 +255,8 @@ def main() -> None:
     last_print = [0.0]
     shown = [(0.0, 0.0, 0.0), -1.0]  # the command and set speed last printed, when
     tw = next((t for t in pol.terms.values() if isinstance(t, TwistCommand)), None)
+    clock = next((t for t in pol.terms.values() if isinstance(t, GaitPhase)), None)
+    publish = getattr(backend, "status", None)  # the sim's viewer (link.policy_status)
 
     def on_step(t, s, c):
         if a.record:
@@ -251,6 +264,8 @@ def main() -> None:
                         s.quat.copy(), s.gyro.copy(), pol.twist.copy(), c.action.copy()))
         if viewer is not None:
             viewer.show(snapshot(s, c))
+        if publish is not None:
+            publish(policy_status(c, tw, clock))
         setp = round(tw.speed, 2) if tw is not None else 0.0
         cmd = (round(float(pol.twist[0]), 2), round(float(pol.twist[2]), 2), setp)
         if cmd != shown[0] and t - shown[1] >= 0.1:  # changes, at most 10 a second

@@ -2,6 +2,19 @@
 
 - a share of commands that turn in place (speed 0, turning), which mjlab's sampler almost
   never produces (its standing commands don't turn, random speeds are rarely ~0);
+- step 20: the walk-straight share (mjlab's rel_forward_envs) at any speed from 0 to the top
+  speed: mjlab raises those to at least 0.3 m/s (hard-coded), and the random draws pair
+  nearly every slow speed with a turn, so slow straight walking (<= 0.2 m/s, |turn| < 0.02)
+  was ~0.3 % of training and the policies stood still when told 0.05 m/s;
+- step 20b (`exclusive_shares`): every command is exactly one kind, drawn with these shares
+  (mjlab's flags overlap and override each other: 20 % standing came out as 15 %):
+      standing          rel_standing_envs        all 0
+      turn in place     rel_turn_in_place_envs   speed 0, |turn| in [max/2, max]
+      walk straight     rel_forward_envs         speed uniform over the whole range
+                                                 (backwards too), no turn
+      slow straight     rel_slow_envs            |speed| uniform in `slow_speed`, backwards
+                                                 with `slow_back_share`, no turn
+      random            the rest                 mjlab's: speed and turn uniform;
 - browser-viewer sliders for only what this task commands: forward speed (-back .. v0) and
   turning (mjlab's sliders also need a sideways range, which is fixed at 0 here), driven
   by the keyboard too (teleop.py).
@@ -30,9 +43,19 @@ class StyleVelocityCommand(UniformVelocityCommand):
         super().__init__(cfg, env)
         self.is_turn_in_place_env = torch.zeros(self.num_envs, dtype=torch.bool,
                                                 device=self.device)
+        self.is_slow_env = torch.zeros_like(self.is_turn_in_place_env)
 
     def _resample_command(self, env_ids: torch.Tensor) -> None:
-        super()._resample_command(env_ids)
+        super()._resample_command(env_ids)  # the random draws (and mjlab's own flags)
+        if self.cfg.exclusive_shares:
+            self._resample_exclusive(env_ids)
+            return
+        fwd = env_ids[self.is_forward_env[env_ids]]
+        if len(fwd) > 0 and self.cfg.forward_min is not None:  # step 20: not >= 0.3 m/s
+            hi = self.cfg.ranges.lin_vel_x[1]
+            self.vel_command_b[fwd, 0] = torch.empty(len(fwd), device=self.device).uniform_(
+                min(self.cfg.forward_min, hi), hi)
+            self.vel_command_w[fwd] = self.vel_command_b[fwd]
         r = torch.empty(len(env_ids), device=self.device)
         turn = r.uniform_(0.0, 1.0) < self.cfg.rel_turn_in_place_envs
         self.is_turn_in_place_env[env_ids] = turn
@@ -46,6 +69,40 @@ class StyleVelocityCommand(UniformVelocityCommand):
             self.vel_command_b[ids, 0] = 0.0
             self.vel_command_b[ids, 1] = 0.0
             self.vel_command_b[ids, 2] = (sign * mag).clamp(lo, hi)
+
+    def _resample_exclusive(self, env_ids: torch.Tensor) -> None:
+        c, dev, n = self.cfg, self.device, len(env_ids)
+        shares = torch.tensor([c.rel_standing_envs, c.rel_turn_in_place_envs,
+                               c.rel_forward_envs, c.rel_slow_envs], device=dev)
+        assert float(shares.sum()) <= 1.0 + 1e-6, "command shares add up to more than 1"
+        kind = torch.searchsorted(shares.cumsum(0), torch.rand(n, device=dev), right=True)
+        stand, tip, straight, slow = (kind == k for k in range(4))
+        self.is_standing_env[env_ids] = stand
+        self.is_turn_in_place_env[env_ids] = tip
+        self.is_forward_env[env_ids] = straight  # (mjlab's name; here either direction)
+        self.is_slow_env[env_ids] = slow
+        lo, hi = c.ranges.lin_vel_x
+        ids = env_ids[straight]
+        if len(ids) > 0:
+            self.vel_command_b[ids, 0] = torch.empty(len(ids), device=dev).uniform_(lo, hi)
+            self.vel_command_b[ids, 1:] = 0.0
+        ids = env_ids[slow]
+        if len(ids) > 0:
+            a, b = c.slow_speed
+            mag = torch.empty(len(ids), device=dev).uniform_(a, b)
+            back = (torch.rand(len(ids), device=dev) < c.slow_back_share) & (lo < 0)
+            self.vel_command_b[ids, 0] = torch.where(back, -mag.clamp(max=-lo),
+                                                     mag.clamp(max=hi))
+            self.vel_command_b[ids, 1:] = 0.0
+        ids = env_ids[tip]
+        if len(ids) > 0:
+            _, top = c.ranges.ang_vel_z
+            mag = torch.empty(len(ids), device=dev).uniform_(0.5 * top, top)
+            sign = torch.where(torch.rand(len(ids), device=dev) < 0.5, -1.0, 1.0)
+            self.vel_command_b[ids, :2] = 0.0
+            self.vel_command_b[ids, 2] = sign * mag
+        self.vel_command_b[env_ids[stand]] = 0.0
+        self.vel_command_w[env_ids] = self.vel_command_b[env_ids]
 
     # -- browser viewer: forward speed and turning only ----------------------------------------
 
@@ -96,6 +153,18 @@ class StyleVelocityCommand(UniformVelocityCommand):
 class StyleVelocityCommandCfg(UniformVelocityCommandCfg):
     rel_turn_in_place_envs: float = 0.0
     """Share of commands that turn in place (speed 0, |turn| in [max/2, max])."""
+    exclusive_shares: bool = False
+    """Step 20b: each command is one kind, drawn with the shares above plus rel_slow_envs
+    (rel_standing_envs and rel_forward_envs then mean exactly that share)."""
+    rel_slow_envs: float = 0.0
+    """Step 20b: share of slow, straight commands (needs exclusive_shares)."""
+    slow_speed: tuple[float, float] = (0.03, 0.3)
+    """Step 20b: their |speed| range, m/s (clamped to the command range)."""
+    slow_back_share: float = 1.0 / 3.0
+    """Step 20b: share of them that walk backwards (when the range goes backwards)."""
+    forward_min: float | None = 0.0
+    """Step 20: the walk-straight share's speeds are uniform in [forward_min, top speed]
+    (None: mjlab's, raised to at least 0.3 m/s)."""
     teleop: bool = False
     """Viewer starts with the sliders / keyboard in control (no random commands)."""
 

@@ -15,7 +15,9 @@ nominal physics). What differs from training is what a deployment changes:
 
 The viewer (mjviser, Python >= 3.11: run this from the training environment) is optional.
 Its "Keyboard teleop in the browser" sends this window's keys to gait-robot (as gait-robot's
-own viewer does; browser_keys.py).
+own viewer does; browser_keys.py). "Policy (gait-robot)" shows gait-robot's speed bar and
+draws the reference gait at the policy's gait clock as a ghost over the robot (sim_overlay.py;
+the export's reference is found automatically, or --reference).
 --record saves the ground truth (pelvis pose, feet) at 50 Hz when the program stops.
 """
 
@@ -113,14 +115,15 @@ class Sim:
 
 
 def serve(export_dir: Path, viewer_port: int | None, noslip: int | None = None,
-          record: Path | None = None, stop=None, ready=None, keys_port: int | None = None
-          ) -> None:
+          record: Path | None = None, stop=None, ready=None, keys_port: int | None = None,
+          reference: Path | None = None) -> None:
     """The real-time loop: PD + band + step at PD_HZ, low_state out every step, low_cmd and
     sim_ctl in. Until Ctrl-C (or `stop` is set, for scripted runs)."""
     sim = Sim(Path(export_dir), noslip)
     link = SimLink()
     J = len(sim.qadr)
-    gui = _Viewer(sim, viewer_port, keys_port) if viewer_port else None
+    gui = (_Viewer(sim, viewer_port, keys_port, Path(export_dir), reference) if viewer_port
+           else None)
     log = []
     dt = sim.m.opt.timestep
     rec_every, view_every = PD_HZ // RECORD_HZ, PD_HZ // VIEW_HZ
@@ -147,7 +150,7 @@ def serve(export_dir: Path, viewer_port: int | None, noslip: int | None = None,
                 log.append((time.time(), sim.d.qpos[:7].copy(), sim.d.xpos[sim.feet].copy(),
                             sim.band_on))
             if gui is not None and k % view_every == 0:
-                gui.sync()
+                gui.sync(link.status(), link.status_age())
             wait = t0 + k * dt - time.perf_counter()
             if wait > 0:
                 time.sleep(wait)
@@ -168,7 +171,9 @@ def serve(export_dir: Path, viewer_port: int | None, noslip: int | None = None,
 class _Viewer:
     """mjviser scene plus the gantry / reset controls (as ~/sim2real's base_sim GUI)."""
 
-    def __init__(self, sim: Sim, port: int, keys_port: int | None = None):
+    def __init__(self, sim: Sim, port: int, keys_port: int | None = None,
+                 export_dir: Path | None = None, reference: Path | None = None):
+        import mujoco
         import viser
         from mjviser import ViserMujocoScene
 
@@ -190,6 +195,11 @@ class _Viewer:
 
             with gui.add_folder("Teleop (gait-robot)"):
                 add_teleop(self.server, keys_port)
+        self.policy = None
+        if export_dir is not None:
+            from gait_robot.sim_overlay import PolicyPanel
+
+            self.policy = PolicyPanel(self.server, sim.m, mujoco, export_dir, reference)
         self._shown = (sim.band_on, sim.band_len)
         print(f"viewer: http://localhost:{port}")
 
@@ -206,8 +216,13 @@ class _Viewer:
             self.enabled.value, self.length.value = s.band_on, s.band_len
         self._shown = (s.band_on, s.band_len)
 
-    def sync(self) -> None:
+    def sync(self, status: dict | None = None, age: float = float("inf")) -> None:
         self.scene.update_from_mjdata(self.sim.d)
+        if self.policy is not None:  # (drawn on the panel's own thread)
+            sc = self.scene  # (mjviser's tracking shifts the world under the camera)
+            track = sc.camera_tracking_enabled and sc._tracked_body_id is not None
+            offset = -self.sim.d.xpos[sc._tracked_body_id] if track else None
+            self.policy.update(status, age, self.sim.d.qpos, offset)
 
 
 def main() -> None:
@@ -222,9 +237,12 @@ def main() -> None:
     ap.add_argument("--keys-port", type=int, default=KEY_PORT,
                     help="gait-robot's browser-key port (its --viewer-port + 1), for the "
                          "window's keyboard teleop")
+    ap.add_argument("--reference", type=Path,
+                    help="the export (.npz) for the reference-gait ghost (default: the one "
+                         "policy.yaml names, from exports/)")
     a = ap.parse_args()
     serve(a.export_dir, None if a.no_viewer else a.port, a.noslip, a.record,
-          keys_port=a.keys_port)
+          keys_port=a.keys_port, reference=a.reference)
 
 
 if __name__ == "__main__":

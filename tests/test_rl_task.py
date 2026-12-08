@@ -1368,3 +1368,63 @@ def test_step18b_only_forward_error_scales_with_the_command(env):
         r = _trust(env, "track_linear_velocity")
         torch.testing.assert_close(r, torch.full_like(r, math.exp(-(dv / std) ** 2)),
                                    atol=2e-3, rtol=0)
+    # step 18c: fwd_std tightens the forward error only (the sideways offset is still on)
+    from gait_studio.rl.trust_rewards import follows_speed
+    off = base.clone()
+    off[:, 0] += 0.05
+    g.robot.write_root_link_velocity_to_sim(off)
+    env.sim.forward()
+    r = follows_speed(env, "gait", std=0.5, relative_floor=SPEED_FLOOR, fwd_std=0.25)
+    std = 0.25 * max(v, SPEED_FLOOR)
+    torch.testing.assert_close(r, torch.full_like(r, math.exp(-(0.05 / std) ** 2)),
+                               atol=2e-3, rtol=0)
+
+
+def test_step20_command_mix(env):
+    """Step 20 / 20b: each command is one kind with the configured shares; walking straight
+    covers the whole range (not mjlab's >= 0.3 m/s), backwards too; the slow share is
+    straight, 0.03-0.3 m/s, a third backwards."""
+    import torch
+
+    from gait_studio.rl.task import (
+        FORWARD_SHARE,
+        SLOW_BACK_SHARE,
+        SLOW_SHARE,
+        SLOW_SPEED,
+        STANDING_SHARE,
+        TURN_IN_PLACE_SHARE,
+    )
+    tw = env.command_manager.get_term("twist")
+    keep = [x.clone() for x in (tw.vel_command_b, tw.vel_command_w, tw.is_forward_env,
+                                tw.is_standing_env, tw.is_turn_in_place_env, tw.is_slow_env)]
+    try:
+        assert tw.cfg.exclusive_shares
+        ids = torch.arange(env.num_envs, device=env.device)
+        V, W, K = [], [], []
+        for _ in range(3000):
+            tw._resample_command(ids)
+            flags = torch.stack((tw.is_standing_env, tw.is_turn_in_place_env,
+                                 tw.is_forward_env, tw.is_slow_env), -1)
+            assert int(flags.sum(-1).max()) <= 1  # one kind each
+            k = torch.where(flags.any(-1), flags.float().argmax(-1), 4)
+            V.append(tw.vel_command_b[:, 0].clone()); W.append(tw.vel_command_b[:, 2].clone())
+            K.append(k)
+        V, W, K = torch.cat(V), torch.cat(W), torch.cat(K)
+        want = (STANDING_SHARE, TURN_IN_PLACE_SHARE, FORWARD_SHARE, SLOW_SHARE)
+        for k, share in enumerate(want):
+            assert float((K == k).float().mean()) == pytest.approx(share, abs=0.015), k
+        lo, hi = tw.cfg.ranges.lin_vel_x
+        st = K == 2
+        assert float(W[st].abs().max()) == 0.0
+        assert float(V[st].min()) < lo + 0.05 and float(V[st].max()) > hi - 0.05
+        assert float((V[st].abs() < 0.1).float().mean()) == pytest.approx(
+            0.2 / (hi - lo), abs=0.03)
+        sl = K == 3
+        assert float(W[sl].abs().max()) == 0.0
+        a, b = SLOW_SPEED
+        assert float(V[sl].abs().min()) >= a - 1e-6 and float(V[sl].abs().max()) <= b + 1e-6
+        assert float((V[sl] < 0).float().mean()) == pytest.approx(SLOW_BACK_SHARE, abs=0.04)
+        assert float(V[K == 0].abs().max()) == 0.0 and float(W[K == 0].abs().max()) == 0.0
+    finally:
+        (tw.vel_command_b[:], tw.vel_command_w[:], tw.is_forward_env[:], tw.is_standing_env[:],
+         tw.is_turn_in_place_env[:], tw.is_slow_env[:]) = keep

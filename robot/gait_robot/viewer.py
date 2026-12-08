@@ -84,6 +84,41 @@ class _Pose:
         mj.mj_kinematics(m, d)
 
 
+def add_meshes(server, m, mj, root: str, rgb, opacity) -> list[tuple[int, object]]:
+    """The robot's visual meshes, one scene node each (posed every frame by `place`); `rgb`
+    None: the model's colours."""
+    out = []
+    for g in range(m.ngeom):
+        if m.geom_type[g] != mj.mjtGeom.mjGEOM_MESH or m.geom_group[g] != 2:
+            continue
+        k = m.geom_dataid[g]
+        v0, nv = m.mesh_vertadr[k], m.mesh_vertnum[k]
+        f0, nf = m.mesh_faceadr[k], m.mesh_facenum[k]
+        mat = m.geom_matid[g]
+        color = rgb or tuple(int(255 * c) for c in
+                             (m.mat_rgba[mat] if mat >= 0 else m.geom_rgba[g])[:3])
+        node = server.scene.add_mesh_simple(
+            f"{root}/geom_{g}", vertices=np.array(m.mesh_vert[v0:v0 + nv]),
+            faces=np.array(m.mesh_face[f0:f0 + nf]), color=color, opacity=opacity,
+            cast_shadow=opacity is None, visible=False)
+        out.append((g, node))
+    return out
+
+
+def place(mj, nodes, d, visible: bool, offset=None) -> None:
+    """Pose `add_meshes`' nodes from MjData `d` (after kinematics), shifted by `offset` (a
+    scene that moves the world, as mjviser's camera tracking), or hide them."""
+    q = np.zeros(4)
+    shift = np.zeros(3) if offset is None else np.asarray(offset, float)
+    for g, node in nodes:
+        if visible:
+            mj.mju_mat2Quat(q, d.geom_xmat[g])
+            node.position = tuple(d.geom_xpos[g] + shift)
+            node.wxyz = tuple(q)
+        if node.visible != visible:
+            node.visible = visible
+
+
 class Viewer:
     """The viewer. `show(snapshot)` from the control loop (cheap: no drawing there);
     `__call__(t)` is an events source like the keyboard's: (mode, Input, source)."""
@@ -135,34 +170,10 @@ class Viewer:
 
     # -- scene -------------------------------------------------------------------------------
     def _add_meshes(self, root: str, rgb, opacity) -> list[tuple[int, object]]:
-        """The robot's visual meshes, one scene node each (posed every frame)."""
-        m, mj = self.m, self.mj
-        out = []
-        for g in range(m.ngeom):
-            if m.geom_type[g] != mj.mjtGeom.mjGEOM_MESH or m.geom_group[g] != 2:
-                continue
-            k = m.geom_dataid[g]
-            v0, nv = m.mesh_vertadr[k], m.mesh_vertnum[k]
-            f0, nf = m.mesh_faceadr[k], m.mesh_facenum[k]
-            mat = m.geom_matid[g]
-            color = rgb or tuple(int(255 * c) for c in
-                                 (m.mat_rgba[mat] if mat >= 0 else m.geom_rgba[g])[:3])
-            node = self.server.scene.add_mesh_simple(
-                f"{root}/geom_{g}", vertices=np.array(m.mesh_vert[v0:v0 + nv]),
-                faces=np.array(m.mesh_face[f0:f0 + nf]), color=color, opacity=opacity,
-                cast_shadow=opacity is None, visible=False)
-            out.append((g, node))
-        return out
+        return add_meshes(self.server, self.m, self.mj, root, rgb, opacity)
 
     def _place(self, nodes, pose: _Pose, visible: bool) -> None:
-        q = np.zeros(4)
-        for g, node in nodes:
-            if visible:
-                self.mj.mju_mat2Quat(q, pose.d.geom_xmat[g])
-                node.position = tuple(pose.d.geom_xpos[g])
-                node.wxyz = tuple(q)
-            if node.visible != visible:
-                node.visible = visible
+        place(self.mj, nodes, pose.d, visible)
 
     def _draw_loop(self) -> None:
         shown = shown_bar = None

@@ -1,0 +1,182 @@
+"""gait-robot-sim's view of the policy: gait-robot's speed bar and the reference gait drawn as
+a ghost over the simulated robot, both from gait-robot's policy_status (link.py).
+
+The ghost is the export's pose at the policy's own gait clock (phase, signed reference
+speed): what the style rewards asked of the robot in training (GaitCommand's target and
+ghost), placed at the robot -- its spot and heading -- with the reference's height, tilt and
+joint angles. Turning in place blends in the export's stepping in place, as in training.
+
+The reference is the export named in the deploy's policy.yaml (source.reference), found
+beside the deploy folder, in exports/ or given with --reference, and must have the same
+gait fingerprint (gait_sha256). It needs gait_studio (the training environment, where
+gait-robot-sim runs anyway for its viewer).
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+# gait_studio.rl.gait_command's: below TURN_SPEED a turn counts as turning in place, fully
+# from TURN_RATE (kept equal by a test)
+TURN_SPEED, TURN_RATE = 0.3, 0.2
+STATUS_TIMEOUT = 1.0  # s without a policy_status: gait-robot isn't running, hide the ghost
+DRAW_HZ = 30  # the panel's own thread (off the simulator's real-time loop)
+GHOST_RGB, GHOST_OPACITY = (60, 140, 255), 0.35  # as gait-robot's viewer
+
+
+def find_reference(export_dir: Path, override: Path | None = None) -> tuple[Path | None, str]:
+    """The deploy's reference export (path, or None and why not)."""
+    import yaml
+
+    src = yaml.safe_load((export_dir / "policy.yaml").read_text()).get("source", {})
+    name, sha = src.get("reference"), src.get("gait_sha256")
+    if override is None and not name:
+        return None, "policy.yaml names no reference"
+    root = Path(__file__).resolve().parents[2]  # custom_walk
+    cands = [override] if override else [export_dir / name, root / "exports" / name,
+                                         Path.cwd() / "exports" / name]
+    for p in cands:
+        if p is not None and p.is_file():
+            got = str(np.load(p)["gait_sha256"])
+            if sha and got != sha:
+                return None, f"{p} is another version of the gait (gait_sha256 differs)"
+            return p, ""
+    return None, f"{name} not found (looked in {', '.join(str(c.parent) for c in cands)})"
+
+
+def _yaw(q) -> float:
+    w, x, y, z = q
+    return float(np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
+
+
+def _qmul(a, b) -> np.ndarray:
+    aw, ax, ay, az = a
+    bw, bx, by, bz = b
+    return np.array([aw * bw - ax * bx - ay * by - az * bz, aw * bx + ax * bw + ay * bz - az * by,
+                     aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw])
+
+
+class ReferenceGhost:
+    """The export's pose at a gait clock, as a full qpos of the sim's model."""
+
+    def __init__(self, path: Path, m, mj):
+        import torch
+
+        from gait_studio.reference import Reference
+
+        self.torch = torch
+        self.ref = Reference(str(path), device="cpu")
+        names = [str(n) for n in np.load(path)["joint_names"]]
+        jid = [mj.mj_name2id(m, mj.mjtObj.mjOBJ_JOINT, f"robot/{n}") for n in names]
+        self.qadr = m.jnt_qposadr[jid]
+        self.nq = m.nq
+
+    def target(self, v: float, phase: float, turn: float) -> dict[str, np.ndarray]:
+        """GaitCommand's target fields at speed |v|, `phase` and yaw-rate command `turn`."""
+        t = self.torch
+        vv, ph = t.tensor([abs(v)]), t.tensor([phase])
+        out = {k: x[0].numpy().astype(float) for k, x in self.ref.lookup(vv, ph).items()}
+        if self.ref.in_place is not None:
+            slow = 1.0 - min(abs(v) / TURN_SPEED, 1.0)
+            w = slow * min(abs(turn) / TURN_RATE, 1.0)
+            if w > 0:
+                ip = {k: x[0].numpy().astype(float)
+                      for k, x in self.ref.lookup_in_place(ph).items()}
+                for k in ("joint_pos", "pelvis_pos"):
+                    out[k] = (1 - w) * out[k] + w * ip[k]
+                a, b = out["pelvis_quat"], ip["pelvis_quat"]
+                b = -b if float(np.dot(a, b)) < 0 else b
+                q = (1 - w) * a + w * b
+                out["pelvis_quat"] = q / np.linalg.norm(q)
+        return out
+
+    def qpos(self, status: dict, robot_qpos: np.ndarray) -> np.ndarray:
+        """At the robot's spot and heading (its heading minus the reference's own hip yaw,
+        as GaitCommand.travel_heading), the reference's height, tilt and joints."""
+        tg = self.target(status.get("v_ref", 0.0), status.get("phase", 0.0),
+                         status["twist"][2] if status.get("twist") else 0.0)
+        heading = _yaw(robot_qpos[3:7]) - _yaw(tg["pelvis_quat"])
+        q = np.zeros(self.nq)
+        q[:2] = robot_qpos[:2]
+        q[2] = tg["pelvis_pos"][2]
+        q[3:7] = _qmul(np.array([np.cos(heading / 2), 0, 0, np.sin(heading / 2)]),
+                       tg["pelvis_quat"])
+        q[self.qadr] = tg["joint_pos"]
+        return q
+
+
+class PolicyPanel:
+    """The sim viewer's "Policy (gait-robot)" folder: the speed bar and the ghost."""
+
+    def __init__(self, server, m, mj, export_dir: Path, reference: Path | None = None):
+        from gait_robot.viewer import add_meshes
+
+        self.server, self.m, self.mj = server, m, mj
+        self.d = mj.MjData(m)
+        self.ghost: ReferenceGhost | None = None
+        path, why = find_reference(export_dir, reference)
+        if path is not None:
+            try:
+                self.ghost = ReferenceGhost(path, m, mj)
+            except ImportError as e:
+                why = f"needs gait_studio (run from the training environment): {e}"
+        gui = server.gui
+        with gui.add_folder("Policy (gait-robot)"):
+            self.bar = gui.add_html("")
+            self.show_ghost = gui.add_checkbox(
+                "Show reference gait", initial_value=self.ghost is not None,
+                disabled=self.ghost is None,
+                hint="The export's pose at the policy's gait clock (what training asked "
+                     "for), drawn over the robot" + ("" if self.ghost else f": {why}"))
+            self.note = gui.add_markdown("" if self.ghost else f"*No reference gait: {why}*")
+        self.nodes = add_meshes(server, m, mj, "/reference_ghost", GHOST_RGB, GHOST_OPACITY)
+        self._bar = None
+        self._lock = threading.Lock()
+        self._latest: tuple | None = None
+        self._stop = threading.Event()
+        threading.Thread(target=self._draw_loop, daemon=True).start()
+        print(f"reference gait: {path}" if self.ghost else f"reference gait: off ({why})")
+
+    def update(self, status: dict | None, age: float, robot_qpos: np.ndarray,
+               offset=None) -> None:
+        """Hand over the latest state (cheap: the simulator's loop calls this); the panel's
+        thread draws it. `offset`: the scene's shift (mjviser's camera tracking moves the
+        world by minus the tracked body's position; the ghost must move with it)."""
+        with self._lock:
+            self._latest = (status, time.monotonic() - age, np.array(robot_qpos, float),
+                            None if offset is None else np.array(offset, float))
+
+    def close(self) -> None:
+        self._stop.set()
+
+    def _draw_loop(self) -> None:
+        while not self._stop.wait(1.0 / DRAW_HZ):
+            with self._lock:
+                latest = self._latest
+            if latest is None:
+                continue
+            status, seen, qpos, offset = latest
+            try:
+                self._draw(status, time.monotonic() - seen, qpos, offset)
+            except Exception as e:  # noqa: BLE001 -- drawing must never stop the simulator
+                print(f"viewer: policy panel: {e!r}")
+
+    def _draw(self, status: dict | None, age: float, robot_qpos: np.ndarray, offset) -> None:
+        from gait_robot.viewer import Viewer, place
+
+        live = status is not None and age < STATUS_TIMEOUT
+        bar = Viewer.speed_html(status if live else None)
+        if not live:
+            bar += "<div style='font-size:0.8em;opacity:0.7'>waiting for gait-robot</div>"
+        if bar != self._bar:
+            self.bar.content = self._bar = bar
+        show = live and self.ghost is not None and bool(self.show_ghost.value)
+        if show:
+            self.d.qpos[:] = self.ghost.qpos(status, robot_qpos)
+            self.mj.mj_kinematics(self.m, self.d)
+        with self.server.atomic():
+            place(self.mj, self.nodes, self.d, show, offset)

@@ -89,7 +89,8 @@ def follows_turn(env: ManagerBasedRlEnv, command_name: str, std: float) -> torch
 
 
 def follows_speed(env: ManagerBasedRlEnv, command_name: str, std: float,
-                  relative_floor: float | None = None) -> torch.Tensor:
+                  relative_floor: float | None = None,
+                  fwd_std: float | None = None) -> torch.Tensor:
     """Step 17: the pelvis velocity vs the command plus the reference's own bounce, sway and
     surge, in the direction of travel (used for speed tracking instead of mjlab's, which
     counts every vertical and sideways pelvis velocity as error -- 8 cm of Bounce or Sway
@@ -106,6 +107,9 @@ def follows_speed(env: ManagerBasedRlEnv, command_name: str, std: float,
     dominate the term (a penguin teacher earned 0.54 of 2 vs 1.51 unscaled), burying the
     forward-speed signal it was meant to sharpen.
 
+    Step 18c (a test, fine-tuning only): `fwd_std` replaces `std` for the forward error
+    (still scaled by the command), e.g. 0.25 for twice as tight.
+
     Step 19: walking backwards, the target's surge is the reversed reference's (negative
     speed): the command is compared with the signed reference speed."""
     g = _gait(env, command_name)
@@ -120,8 +124,9 @@ def follows_speed(env: ManagerBasedRlEnv, command_name: str, std: float,
     err2 = (torch.stack((along, side, v[:, 2]), -1) - want) ** 2
     if relative_floor is None:
         return torch.exp(-err2.sum(-1) / std**2)
-    fwd_std = std * twist[:, :2].norm(dim=-1).clamp(min=relative_floor)
-    return torch.exp(-err2[:, 0] / fwd_std**2 - err2[:, 1:].sum(-1) / std**2)
+    f_std = (std if fwd_std is None else fwd_std) * \
+        twist[:, :2].norm(dim=-1).clamp(min=relative_floor)
+    return torch.exp(-err2[:, 0] / f_std**2 - err2[:, 1:].sum(-1) / std**2)
 
 
 def angular_momentum_vs_reference(env: ManagerBasedRlEnv, command_name: str,

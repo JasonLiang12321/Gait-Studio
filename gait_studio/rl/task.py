@@ -53,7 +53,13 @@ NUM_ENVS = 8192  # default (MimicLite: 8192 a GPU; ~1.5x the experience a second
 # as 4096, which left it 72 % busy); override with --env.scene.num-envs
 NUM_MINI_BATCHES = 8  # with NUM_ENVS: the mini-batch size of 4096 x 4 (rsl_rl default)
 TURN_RATE = 0.5  # rad/s: yaw-rate commands in [-TURN_RATE, TURN_RATE]
-STANDING_SHARE = 0.2  # share of commands that are exactly 0 (stand still)
+# Step 20b: the command mix, each command exactly one kind (velocity_command.py); the random
+# speed + turn draws are the rest (30 %). Before (overlapping mjlab flags): 15 % standing,
+# 25 % turn in place, 12 % straight from 0.3 m/s, 48 % random; GAIT_COMMAND_MIX=old.
+STANDING_SHARE = 0.15  # share of commands that are exactly 0 (stand still)
+SLOW_SHARE = 0.15  # slow (|speed| 0.03 .. 0.3 m/s), straight, a third of them backwards
+SLOW_SPEED = (0.03, 0.3)
+SLOW_BACK_SHARE = 1.0 / 3.0
 SPEED_FLOOR = 0.2  # m/s: step 18, speed error scaled by max(|command|, this)
 # Step 19: backwards walking (the export with time reversed) up to this share of v0 ...
 BACK_FRACTION = 0.5
@@ -65,7 +71,7 @@ def back_speed(v0: float) -> float:
     if os.environ.get("GAIT_BACKWARDS", "1") == "0":
         return 0.0
     return round(min(BACK_FRACTION * v0, BACK_MAX), 3)
-FORWARD_SHARE = 0.2  # share of commands that walk straight (no turning)
+FORWARD_SHARE = 0.15  # walk straight (no turning), any speed in the range, backwards too
 # mjlab gait-shaping terms: the style reference replaces them (added later, not edited in)
 GAIT_SHAPING = ("pose", "air_time", "foot_clearance", "foot_swing_height")
 WANDB_PROJECT = "gait-style"
@@ -144,9 +150,12 @@ REF_RELATIVE = (
     ("upright", style_rewards.torso_tilt, {"std": 0.2 ** 0.5}),
     # step 18 (a test): the speed error scaled by the command, so slow walking pays
     # (GAIT_SPEED_RELATIVE=0: step 17's fixed 0.5 m/s)
+    # step 18c (a test, for a fine-tune): GAIT_SPEED_FWD_STD tightens the forward error only
     ("track_linear_velocity", trust_rewards.follows_speed,
-     {"std": 0.5, "relative_floor": SPEED_FLOOR} if os.environ.get("GAIT_SPEED_RELATIVE", "1")
-     != "0" else {"std": 0.5}),
+     {"std": 0.5, "relative_floor": SPEED_FLOOR,
+      **({"fwd_std": float(os.environ["GAIT_SPEED_FWD_STD"])}
+         if os.environ.get("GAIT_SPEED_FWD_STD") else {})}
+     if os.environ.get("GAIT_SPEED_RELATIVE", "1") != "0" else {"std": 0.5}),
     ("angular_momentum", trust_rewards.angular_momentum_vs_reference,
      {"sensor_name": "robot/root_angmom"}),
     # step 17b: action smoothness beyond the reference's own change (mjlab's charged a
@@ -202,8 +211,17 @@ def env_cfg(reference: str | Path, play: bool = False) -> ManagerBasedRlEnvCfg:
     twist.heading_command = False
     twist.rel_heading_envs = 0.0
     twist.rel_standing_envs = STANDING_SHARE
-    # mjlab's forward envs walk at >= 0.3 m/s; only when that is within the range
-    twist.rel_forward_envs = FORWARD_SHARE if v0 >= 0.3 else 0.0
+    twist.rel_forward_envs = FORWARD_SHARE
+    # step 20b: exclusive shares with slow straight commands (velocity_command.py);
+    # GAIT_COMMAND_MIX=old: mjlab's overlapping flags, its walk-straight share >= 0.3 m/s
+    if os.environ.get("GAIT_COMMAND_MIX") == "old":
+        twist.rel_standing_envs = 0.2
+        twist.forward_min = None
+        twist.rel_forward_envs = 0.2 if v0 >= 0.3 else 0.0
+    else:
+        twist.exclusive_shares = True
+        twist.rel_slow_envs = SLOW_SHARE
+        twist.slow_speed, twist.slow_back_share = SLOW_SPEED, SLOW_BACK_SHARE
 
     # Step 2: the reference -- each robot's phase clock and target (after "twist": reads it),
     # and the phase as an observation (sin, cos) for the policy and the critic.
