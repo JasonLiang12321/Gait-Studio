@@ -8,7 +8,8 @@ joint angles. Turning in place blends in the export's stepping in place, as in t
 
 The reference is the export named in the deploy's policy.yaml (source.reference), found
 beside the deploy folder, in exports/ or given with --reference, and must have the same
-gait fingerprint (gait_sha256). It needs gait_studio (the training environment, where
+gait fingerprint (gait_sha256). When gait-robot switches policy (its status names the running
+export), the ghost's reference follows. It needs gait_studio (the training environment, where
 gait-robot-sim runs anyway for its viewer).
 """
 
@@ -24,7 +25,8 @@ import numpy as np
 # from TURN_RATE (kept equal by a test)
 TURN_SPEED, TURN_RATE = 0.3, 0.2
 STATUS_TIMEOUT = 1.0  # s without a policy_status: gait-robot isn't running, hide the ghost
-DRAW_HZ = 30  # the panel's own thread (off the simulator's real-time loop)
+DRAW_HZ = 30
+LIST_EVERY_S = 3.0  # s: the deploy folder is listed again  # the panel's own thread (off the simulator's real-time loop)
 GHOST_RGB, GHOST_OPACITY = (60, 140, 255), 0.35  # as gait-robot's viewer
 
 
@@ -69,6 +71,7 @@ class ReferenceGhost:
         from gait_studio.reference import Reference
 
         self.torch = torch
+        self.path = path
         self.ref = Reference(str(path), device="cpu")
         names = [str(n) for n in np.load(path)["joint_names"]]
         jid = [mj.mj_name2id(m, mj.mjtObj.mjOBJ_JOINT, f"robot/{n}") for n in names]
@@ -117,13 +120,8 @@ class PolicyPanel:
 
         self.server, self.m, self.mj = server, m, mj
         self.d = mj.MjData(m)
-        self.ghost: ReferenceGhost | None = None
-        path, why = find_reference(export_dir, reference)
-        if path is not None:
-            try:
-                self.ghost = ReferenceGhost(path, m, mj)
-            except ImportError as e:
-                why = f"needs gait_studio (run from the training environment): {e}"
+        self.export = str(Path(export_dir).resolve())
+        self.ghost, why = self._load(Path(export_dir), reference)
         gui = server.gui
         with gui.add_folder("Policy (gait-robot)"):
             self.bar = gui.add_html("")
@@ -133,13 +131,46 @@ class PolicyPanel:
                 hint="The export's pose at the policy's gait clock (what training asked "
                      "for), drawn over the robot" + ("" if self.ghost else f": {why}"))
             self.note = gui.add_markdown("" if self.ghost else f"*No reference gait: {why}*")
+            from gait_robot.switch import list_exports
+
+            self.root = Path(export_dir).resolve().parent
+            names = tuple(list_exports(self.root)) or (Path(export_dir).name,)
+            cur = Path(export_dir).resolve().name
+            self.pick = gui.add_dropdown("Deploy", names,
+                                         initial_value=cur if cur in names else names[0])
+            go = gui.add_button("Switch", hint="gait-robot: commands 0, stand, then ramp in "
+                                                "the new policy (2 s)")
+            go.on_click(lambda _: self._ask(self.pick.value))
+            self.switch_note = gui.add_html("")
+        self._requests: list[str] = []
+        self._listed = 0.0
         self.nodes = add_meshes(server, m, mj, "/reference_ghost", GHOST_RGB, GHOST_OPACITY)
         self._bar = None
         self._lock = threading.Lock()
         self._latest: tuple | None = None
         self._stop = threading.Event()
         threading.Thread(target=self._draw_loop, daemon=True).start()
-        print(f"reference gait: {path}" if self.ghost else f"reference gait: off ({why})")
+        print(f"reference gait: {self.ghost.path}" if self.ghost
+              else f"reference gait: off ({why})")
+
+    def _load(self, export_dir: Path, reference: Path | None = None):
+        """The export's reference ghost (or None and why not)."""
+        path, why = find_reference(export_dir, reference)
+        if path is None:
+            return None, why
+        try:
+            return ReferenceGhost(path, self.m, self.mj), ""
+        except ImportError as e:
+            return None, f"needs gait_studio (run from the training environment): {e}"
+
+    def _follow(self, export: str) -> None:
+        """gait-robot switched policy: that export's reference for the ghost."""
+        self.export = export
+        self.ghost, why = self._load(Path(export))
+        self.show_ghost.disabled = self.ghost is None
+        self.note.content = "" if self.ghost else f"*No reference gait: {why}*"
+        print(f"policy switched to {Path(export).name}; reference gait: "
+              f"{self.ghost.path if self.ghost else f'off ({why})'}")
 
     def update(self, status: dict | None, age: float, robot_qpos: np.ndarray,
                offset=None) -> None:
@@ -149,6 +180,26 @@ class PolicyPanel:
         with self._lock:
             self._latest = (status, time.monotonic() - age, np.array(robot_qpos, float),
                             None if offset is None else np.array(offset, float))
+
+    def _ask(self, name: str) -> None:
+        with self._lock:
+            self._requests.append(name)
+
+    def take_requests(self) -> list[str]:
+        """Switch requests from the button, for the simulator's loop to send."""
+        with self._lock:
+            out, self._requests = self._requests, []
+        return out
+
+    def _list(self) -> None:
+        from gait_robot.switch import list_exports
+
+        names = tuple(list_exports(self.root))
+        if names and tuple(self.pick.options) != names:
+            keep = self.pick.value
+            self.pick.options = names
+            if keep in names:
+                self.pick.value = keep
 
     def close(self) -> None:
         self._stop.set()
@@ -169,7 +220,28 @@ class PolicyPanel:
         from gait_robot.viewer import Viewer, place
 
         live = status is not None and age < STATUS_TIMEOUT
+        if live and status.get("export") and status["export"] != self.export:
+            self._follow(status["export"])
+        if time.monotonic() - self._listed > LIST_EVERY_S:  # new exports show up
+            self._listed = time.monotonic()
+            self._list()
+        note = ""
+        if not live:
+            note = "gait-robot not running: nothing to switch"
+        elif status.get("switching"):
+            note = (f"<b style='color:#d9822b'>switching to {status['switching']}</b> · "
+                    f"{status.get('switch_state', '')}")
+        elif status.get("switch_note"):
+            note = status["switch_note"]
+        note = f"<div style='font-size:0.85em'>{note}</div>"
+        if note != self.switch_note.content:
+            self.switch_note.content = note
         bar = Viewer.speed_html(status if live else None)
+        if live and status.get("policy"):
+            busy = status.get("switching")
+            bar = (f"<div style='font-size:0.85em'>policy <b>{status['policy']}</b>"
+                   + (f" · <b style='color:#d9822b'>switching to {busy}</b>" if busy else "")
+                   + "</div>" + bar)
         if not live:
             bar += "<div style='font-size:0.8em;opacity:0.7'>waiting for gait-robot</div>"
         if bar != self._bar:

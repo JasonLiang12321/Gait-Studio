@@ -17,7 +17,8 @@ The viewer (mjviser, Python >= 3.11: run this from the training environment) is 
 Its "Keyboard teleop in the browser" sends this window's keys to gait-robot (as gait-robot's
 own viewer does; browser_keys.py). "Policy (gait-robot)" shows gait-robot's speed bar and
 draws the reference gait at the policy's gait clock as a ghost over the robot (sim_overlay.py;
-the export's reference is found automatically, or --reference).
+the export's reference is found automatically, or --reference), and switches gait-robot to
+another export under the same deploy folder (Switch: link.py's policy_ctl).
 --record saves the ground truth (pelvis pose, feet) at 50 Hz when the program stops.
 """
 
@@ -143,6 +144,9 @@ def serve(export_dir: Path, viewer_port: int | None, noslip: int | None = None,
                     sim.set_band(msg.get("band", sim.band_on), msg.get("length"))
             if gui is not None:
                 gui.poll()
+                for name in gui.switch_requests():  # (sent from this loop: zmq is one-thread)
+                    if not link.policy_request(switch=name):
+                        print(f"switch to {name}: gait-robot is not connected")
             sim.step()
             k += 1
             link.publish(k, *sim.state())
@@ -215,6 +219,9 @@ class _Viewer:
         elif (s.band_on, s.band_len) != self._shown:
             self.enabled.value, self.length.value = s.band_on, s.band_len
         self._shown = (s.band_on, s.band_len)
+
+    def switch_requests(self) -> list[str]:
+        return self.policy.take_requests() if self.policy is not None else []
 
     def sync(self, status: dict | None = None, age: float = float("inf")) -> None:
         self.scene.update_from_mjdata(self.sim.d)

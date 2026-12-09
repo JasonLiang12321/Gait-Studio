@@ -7,9 +7,11 @@
                reset buttons, for scripted runs)
     policy_status  policy -> sim, every control step: JSON of what the sim's viewer shows
                beside the robot (the command, set / top speeds, the gait clock), display only
+    policy_ctl sim -> policy: JSON {"switch": "<deploy folder name>"} (the sim viewer's
+               Policy > Switch; gait-robot's switch.py does it)
 
-The simulator binds all four; the policy side connects. GAIT_LINK_PORT=<base> moves the
-ports to base .. base+3 (a second sim + controller pair beside a running one). float64
+The simulator binds all five; the policy side connects. GAIT_LINK_PORT=<base> moves the
+ports to base .. base+4 (a second sim + controller pair beside a running one). float64
 arrays, newest only (CONFLATE): a late reader gets the latest state, never a backlog.
 """
 
@@ -26,7 +28,8 @@ from gait_robot.runtime import RobotState
 
 HOST = "127.0.0.1"
 PORT_BASE = 5690  # (~/sim2real uses 5590/5591)
-PORTS = {"low_state": 0, "low_cmd": 1, "sim_ctl": 2, "policy_status": 3}  # from the base
+PORTS = {"low_state": 0, "low_cmd": 1, "sim_ctl": 2, "policy_status": 3,
+         "policy_ctl": 4}  # from the base
 STALE_SECONDS = 0.05  # the sim publishes at 500 Hz; older than this: no fresh state
 
 
@@ -70,6 +73,9 @@ class SimLink:
         self.ctl.setsockopt(zmq.LINGER, 0)
         self.ctl.bind(addr("sim_ctl", host))
         self.status_sub = _sub(ctx, addr("policy_status", host), bind=True)
+        self.policy_ctl = ctx.socket(zmq.PUSH)
+        self.policy_ctl.setsockopt(zmq.LINGER, 0)
+        self.policy_ctl.bind(addr("policy_ctl", host))
         self._status: dict | None = None
         self._status_t = 0.0
 
@@ -110,8 +116,16 @@ class SimLink:
                 pass
         return out
 
+    def policy_request(self, **msg) -> bool:
+        """To gait-robot (policy_ctl), e.g. switch="sumo_stomp"; False if it isn't connected."""
+        try:
+            self.policy_ctl.send(json.dumps(msg).encode(), flags=zmq.NOBLOCK)
+            return True
+        except zmq.Again:
+            return False
+
     def close(self) -> None:
-        for s in (self.state, self.cmd, self.ctl, self.status_sub):
+        for s in (self.state, self.cmd, self.ctl, self.status_sub, self.policy_ctl):
             s.close(linger=0)
 
 
@@ -127,6 +141,9 @@ class SimBackend:
         self.ctl.setsockopt(zmq.LINGER, 1000)
         self.ctl.connect(addr("sim_ctl", host))
         self.status_pub = _pub(ctx, addr("policy_status", host), bind=False)
+        self.policy_ctl = ctx.socket(zmq.PULL)
+        self.policy_ctl.setsockopt(zmq.LINGER, 0)
+        self.policy_ctl.connect(addr("policy_ctl", host))
         self._last: RobotState | None = None
         self._last_t = 0.0
         t0 = time.monotonic()
@@ -169,6 +186,16 @@ class SimBackend:
         """Gantry / reset messages to the simulator (band=bool, length=m, reset=True)."""
         self.ctl.send(json.dumps(msg).encode())
 
+    def requests(self) -> list[dict]:
+        """The sim viewer's requests (policy_ctl), e.g. {"switch": name}, since the last call."""
+        out = []
+        while (b := recv_latest(self.policy_ctl)) is not None:
+            try:
+                out.append(json.loads(b))
+            except ValueError:
+                pass
+        return out
+
     def close(self) -> None:
-        for s in (self.state, self.cmd, self.ctl, self.status_pub):
+        for s in (self.state, self.cmd, self.ctl, self.status_pub, self.policy_ctl):
             s.close(linger=0 if s is not self.ctl else 1000)

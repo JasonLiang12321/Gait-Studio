@@ -22,6 +22,9 @@ let go of a / d with w still down and the robot stops (press w again). The viewe
 "Keyboard teleop in the browser" takes the same keys from the browser, without that limit
 (browser_keys.py).
 
+The viewer's Policy folder (and gait-robot-sim's) switches to another export under the same deploy folder (switch.py:
+commands 0, the robot brought to a stand, the new policy ramped in).
+
 The viewer (http://localhost:8091, --no-viewer to skip; viewer.py) draws the robot from
 what the policy receives (encoders, IMU), a blue ghost of the pose the policy commands --
 previewed while hanging in damp / init, nothing sent -- and green / orange / red checks of
@@ -201,10 +204,19 @@ class Events:
         return mode, Input(presses=presses, held=held, stick=stick), src
 
 
-def policy_status(ctl: Controller, tw: TwistCommand | None, clock: GaitPhase | None) -> dict:
+def command_terms(pol) -> tuple[TwistCommand | None, GaitPhase | None]:
+    """The policy's twist command and gait clock terms (None if it has none)."""
+    terms = getattr(pol, "terms", {}).values()
+    return (next((t for t in terms if isinstance(t, TwistCommand)), None),
+            next((t for t in terms if isinstance(t, GaitPhase)), None))
+
+
+def policy_status(ctl: Controller, tw: TwistCommand | None, clock: GaitPhase | None,
+                  switch: dict | None = None) -> dict:
     """What gait-robot-sim's viewer shows beside the robot (link.policy_status): the command,
-    the set / top speeds (its speed bar) and the gait clock (its reference ghost)."""
-    out = {"mode": ctl.mode, "twist": [float(x) for x in ctl.policy.twist]}
+    the set / top speeds (its speed bar), the gait clock (its reference ghost) and the
+    running export (switch.Switcher.status: the ghost follows a switch)."""
+    out = {"mode": ctl.mode, "twist": [float(x) for x in ctl.policy.twist], **(switch or {})}
     if tw is not None:
         out.update(set_speed=tw.speed, max_speed=tw.max_speed, max_back_speed=tw.max_back_speed,
                    back_capped=tw.back_capped)
@@ -247,30 +259,42 @@ def main() -> None:
             ap.error("--remote needs the real G1 (--robot g1)")
         from gait_robot.link import SimBackend
         backend = SimBackend(pol.joint_names, a.sim_host)
+    from gait_robot.switch import Switcher
+    switcher = Switcher(ctl, a.export_dir)
     viewer = None
     if not a.no_viewer:
         from gait_robot.viewer import Viewer, local_ips, snapshot
         hosts = None
         if a.robot == "g1":  # on the robot: its own addresses, to open from the laptop
             hosts = [ip for _, ip in local_ips()] or None
-        viewer = Viewer(a.export_dir, pol, a.viewer_port, remote=a.remote, hosts=hosts)
+        viewer = Viewer(a.export_dir, pol, a.viewer_port, remote=a.remote, hosts=hosts,
+                        switcher=switcher)
     inputs = Remote(backend) if a.remote else Keyboard()
-    events = Events(inputs, viewer)
+    switcher.events = Events(inputs, viewer)  # commands 0 while switching
+    events = switcher
     rec: list[tuple] = []
     last_print = [0.0]
     shown = [(0.0, 0.0, 0.0), -1.0]  # the command and set speed last printed, when
-    tw = next((t for t in pol.terms.values() if isinstance(t, TwistCommand)), None)
-    clock = next((t for t in pol.terms.values() if isinstance(t, GaitPhase)), None)
     publish = getattr(backend, "status", None)  # the sim's viewer (link.policy_status)
 
+    requests = getattr(backend, "requests", None)  # the sim viewer's Policy > Switch
+
     def on_step(t, s, c):
+        for msg in requests() if requests is not None else ():
+            if msg.get("switch"):
+                why = switcher.request(msg["switch"])
+                if why:
+                    print(f"sim viewer: switch refused: {why}\r")
+        switcher.step(t, s)
+        pol = c.policy  # (a switch replaces it)
+        tw, clock = command_terms(pol)
         if a.record:
             rec.append((time.time(), c.mode, s.joint_pos.copy(), s.joint_vel.copy(),
                         s.quat.copy(), s.gyro.copy(), pol.twist.copy(), c.action.copy()))
         if viewer is not None:
             viewer.show(snapshot(s, c))
         if publish is not None:
-            publish(policy_status(c, tw, clock))
+            publish(policy_status(c, tw, clock, switcher.status()))
         setp = round(tw.speed, 2) if tw is not None else 0.0
         capped = tw is not None and tw.back_capped
         cmd = (round(float(pol.twist[0]), 2), round(float(pol.twist[2]), 2), setp, capped)
@@ -284,12 +308,13 @@ def main() -> None:
                   f"  turn {cmd[1]:+.2f} rad/s{cap}\r")
         if t - last_print[0] >= 5.0:
             last_print[0] = t
-            print(f"t={t:6.1f}s  {status(c)}\r")
+            print(f"t={t:6.1f}s  {status(c)}  [{switcher.current.name}]\r")
 
     keys = ("A init, R1 policy, R2 damp (stop), B speed 0" if a.remote else
             "i init, m policy, o damp (stop), w walk / s walk back (held), q/e set speed, "
             "a/d turn, space set speed 0")
-    print(f"motors damping. {keys}. Ctrl-C quits (motors zero: limp).\r")
+    print(f"policy {switcher.current.name}. motors damping. {keys}. "
+          f"Ctrl-C quits (motors zero: limp).\r")
     s_last = [None]
     try:
         run(backend, ctl, events, float("inf"),
@@ -298,7 +323,8 @@ def main() -> None:
         pass
     finally:
         if s_last[0] is not None:  # zero: no stiffness, no damping -- the motors go limp
-            backend.send(s_last[0].joint_pos, np.zeros_like(pol.kp), np.zeros_like(pol.kd))
+            p = ctl.policy
+            backend.send(s_last[0].joint_pos, np.zeros_like(p.kp), np.zeros_like(p.kd))
         backend.close()
         if isinstance(inputs, Keyboard):
             inputs.close()

@@ -15,6 +15,8 @@ it, and whether the inputs look sane -- in the browser (http://localhost:8091).
 - Checks: tilt, gyro, joints in range, the size of the policy's action, how far its target
   is from the measured pose, late / stale steps, whether "policy" would start now and the
   guard's last trip (runtime.Controller) -- green, orange, red.
+- Policy: which export is running; pick another under the same deploy folder and Switch
+  (switch.py: commands 0, brought to a stand, the new one ramped in). Orange while switching.
 - Controls: the same as the keys (Init / Policy / Damp, walk / walk back, set speed, turn),
   and a green speed bar: the commanded speed, a tick at the set speed, full width the top
   speed; orange, with "BACK CAP", when walking backwards is held at max_back_speed.
@@ -40,6 +42,7 @@ from gait_robot.runtime import (GUARD_SPEED, PERF_KEYS, PERF_WINDOW, Input, Twis
                                 projected_gravity)
 
 VIEW_HZ = 20
+LIST_EVERY_S = 3.0  # s: the deploy folder is listed again (new exports appear)
 FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
 TURNS = {"left": {"left"}, "straight": set(), "right": {"right"}}
 WALK = {"stop": set(), "walk": {"w"}, "back": {"s"}}  # the Walk buttons: as holding w / s
@@ -126,12 +129,15 @@ class Viewer:
     `__call__(t)` is an events source like the keyboard's: (mode, Input, source)."""
 
     def __init__(self, export_dir: Path, policy, port: int, remote: bool = False,
-                 hosts: list[str] | None = None):
+                 hosts: list[str] | None = None, switcher=None):
         import mujoco
         import viser
 
         self.mj = mujoco
         self.pol = policy
+        self.switcher = switcher
+        if switcher is not None:
+            switcher.on_switch.append(lambda p: setattr(self, "pol", p))
         m = self.m = mujoco.MjModel.from_binary_path(str(Path(export_dir) / "robot.mjb"))
         jid = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"robot/{n}")
                for n in policy.joint_names]
@@ -179,7 +185,18 @@ class Viewer:
 
     def _draw_loop(self) -> None:
         shown = shown_bar = None
+        listed = 0.0
         while not self._stop.is_set():
+            if self.switcher is not None:
+                try:
+                    html = self.policy_html(self.switcher.status())
+                    if html != self.policy_panel.content:
+                        self.policy_panel.content = html
+                    if time.monotonic() - listed > LIST_EVERY_S:  # new exports show up
+                        listed = time.monotonic()
+                        self._list_exports()
+                except Exception as e:  # noqa: BLE001
+                    print(f"viewer: {e!r}\r")
             with self._lock:
                 snap = self._snap
             if snap is not None:
@@ -357,10 +374,47 @@ class Viewer:
                 f"<th style='text-align:right'>mean ms</th><th style='text-align:right'>max ms"
                 f"</th></tr>{''.join(rows)}</table></div>")
 
+    @staticmethod
+    def policy_html(st: dict) -> str:
+        """The running export; orange while switching (what it waits for), the last result."""
+        busy = st.get("switching")
+        color = BAR_CAP if busy else BAR_GREEN
+        line2 = (f"<b style='color:{BAR_CAP}'>switching to {busy}</b> · {st['switch_state']}"
+                 if busy else st.get("switch_note") or "")
+        return (f"<div style='{FONT}'><div style='{CELL}'>running <b style='color:{color}'>"
+                f"{st['policy']}</b></div><div style='{CELL}' title='{line2}'>{line2}</div></div>")
+
+    def _list_exports(self) -> None:
+        from gait_robot.switch import list_exports
+
+        names = tuple(list_exports(self.switcher.root)) or (self.switcher.current.name,)
+        if tuple(self.pick.options) != names:
+            keep = self.pick.value
+            self.pick.options = names
+            if keep in names:
+                self.pick.value = keep
+
+    def _switch(self) -> None:
+        why = self.switcher.request(self.pick.value)
+        if why:
+            print(f"viewer: switch refused: {why}\r")
+
     # -- controls ----------------------------------------------------------------------------
     def _gui(self, remote: bool) -> None:
         """The buttons first (they never move), then the readouts, fixed in size."""
         gui = self.server.gui
+        if self.switcher is not None:
+            from gait_robot.switch import list_exports
+
+            with gui.add_folder("Policy"):
+                self.policy_panel = gui.add_html(self.policy_html(self.switcher.status()))
+                names = tuple(list_exports(self.switcher.root)) or (self.switcher.current.name,)
+                cur = self.switcher.current.name
+                self.pick = gui.add_dropdown("Deploy", names,
+                                             initial_value=cur if cur in names else names[0])
+                go = gui.add_button("Switch", hint="commands 0, stand, then ramp in the new "
+                                                    "policy (2 s)")
+                go.on_click(lambda _: self._switch())
         with gui.add_folder("Mode"):
             for label, mode in (("Init (i)", "init"), ("Policy (m)", "policy"),
                                 ("Damp (o)", "damp")):
