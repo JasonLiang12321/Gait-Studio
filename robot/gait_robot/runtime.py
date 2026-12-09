@@ -543,7 +543,9 @@ def run(backend: Backend, ctl: Controller, events, until: float, on_step=None,
             if fresh is None and s is not None:
                 ctl.stale += 1
                 if ctl.mode != "damp":
-                    log(f"t={t:.2f}s: no fresh robot state -> damp")
+                    age = getattr(backend, "state_age", None)
+                    since = f" (last state {1000 * age():.0f} ms ago)" if age else ""
+                    log(f"t={t:.2f}s: no fresh robot state{since} -> damp")
                     ctl.set_mode("damp", s)
             if fresh is not None:
                 s = fresh

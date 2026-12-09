@@ -168,6 +168,10 @@ class SimBackend:
             return None
         return self._last
 
+    def state_age(self) -> float:
+        """Seconds since the last low_state arrived (for the stale-state log)."""
+        return time.monotonic() - self._last_t
+
     def send(self, q, kp, kd) -> None:
         msg = np.concatenate((q, kp, kd)).astype(np.float64)
         try:

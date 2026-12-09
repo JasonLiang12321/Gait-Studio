@@ -26,7 +26,8 @@ import numpy as np
 TURN_SPEED, TURN_RATE = 0.3, 0.2
 STATUS_TIMEOUT = 1.0  # s without a policy_status: gait-robot isn't running, hide the ghost
 DRAW_HZ = 30
-LIST_EVERY_S = 3.0  # s: the deploy folder is listed again  # the panel's own thread (off the simulator's real-time loop)
+LIST_EVERY_S = 3.0  # s: the deploy folder is listed again
+PRELOAD_GAP_S = 0.2  # s between preloaded references (a startup trickle, not a burst)  # the panel's own thread (off the simulator's real-time loop)
 GHOST_RGB, GHOST_OPACITY = (60, 140, 255), 0.35  # as gait-robot's viewer
 
 
@@ -121,7 +122,9 @@ class PolicyPanel:
         self.server, self.m, self.mj = server, m, mj
         self.d = mj.MjData(m)
         self.export = str(Path(export_dir).resolve())
+        self._ghosts: dict[str, tuple] = {}  # export -> (ghost, why): loaded once
         self.ghost, why = self._load(Path(export_dir), reference)
+        self._ghosts[self.export] = (self.ghost, why)
         gui = server.gui
         with gui.add_folder("Policy (gait-robot)"):
             self.bar = gui.add_html("")
@@ -150,6 +153,7 @@ class PolicyPanel:
         self._latest: tuple | None = None
         self._stop = threading.Event()
         threading.Thread(target=self._draw_loop, daemon=True).start()
+        threading.Thread(target=self._preload, daemon=True).start()
         print(f"reference gait: {self.ghost.path}" if self.ghost
               else f"reference gait: off ({why})")
 
@@ -163,10 +167,30 @@ class PolicyPanel:
         except ImportError as e:
             return None, f"needs gait_studio (run from the training environment): {e}"
 
+    def _preload(self) -> None:
+        """Every deploy folder's reference, loaded now (spaced out), so a switch has nothing to
+        load: a ~25 ms load on the panel's thread at the switch held up the simulator's
+        real-time loop (same process) with browsers connected -- past gait-robot's 50 ms
+        stale-state limit it damps."""
+        from gait_robot.switch import list_exports
+
+        for name in list_exports(self.root):
+            if self._stop.is_set():
+                return
+            key = str((self.root / name).resolve())
+            if key not in self._ghosts:
+                try:
+                    self._ghosts[key] = self._load(self.root / name)
+                except Exception as e:  # noqa: BLE001 -- a bad folder: no ghost for it
+                    self._ghosts[key] = (None, repr(e))
+                time.sleep(PRELOAD_GAP_S)
+
     def _follow(self, export: str) -> None:
-        """gait-robot switched policy: that export's reference for the ghost."""
+        """gait-robot switched policy: that export's reference for the ghost (preloaded)."""
         self.export = export
-        self.ghost, why = self._load(Path(export))
+        if export not in self._ghosts:  # (a folder added after the start)
+            self._ghosts[export] = self._load(Path(export))
+        self.ghost, why = self._ghosts[export]
         self.show_ghost.disabled = self.ghost is None
         self.note.content = "" if self.ghost else f"*No reference gait: {why}*"
         print(f"policy switched to {Path(export).name}; reference gait: "
