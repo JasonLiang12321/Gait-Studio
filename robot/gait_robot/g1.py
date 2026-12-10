@@ -127,7 +127,7 @@ class G1Backend:
                 import unitree_interface as iface
             except ImportError as e:
                 raise ImportError("unitree_interface is not installed: `uv sync --extra g1` "
-                                  "on the Jetson (quick-and-easy.md)") from e
+                                  "on the Jetson (README.md, 6d)") from e
         self._robot = iface.create_robot(interface, iface.RobotType.G1, iface.MessageType.HG)
         _KEEP.append(self._robot)
         self._robot.set_control_mode(iface.ControlMode.PR)
