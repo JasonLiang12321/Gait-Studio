@@ -49,9 +49,9 @@ def play() -> None:
     _run("gait-play", main)
 
 
-# iterations per stage (the golden policy: teacher 10000, distill 1500, then 3000 + 2000 + 2000
-# fine-tuning as the reward terms were added -- here all from the start)
-ROA_ITERS = {"teacher": 10000, "distill": 1500, "finetune": 7000}
+# iterations per stage (2026-12-10, from the roa20b runs: teacher reward flat past ~5000,
+# distill loss flat by ~800, fine-tune veer still improving at 3000)
+ROA_ITERS = {"teacher": 6000, "distill": 1000, "finetune": 4000}
 
 
 def _last_checkpoint(reference: Path, run_name: str) -> Path:

@@ -1,44 +1,129 @@
 # G1 Gait Studio
 
-Author the *style* of a walk for the Unitree G1 in the browser, then export it as a
-reference that an RL policy learns to imitate at any speed from standing still to the
-speed you authored.
+Design the *style* of a walk for the Unitree G1 in your browser. Train a policy that walks
+in that style at any speed, from standing still up to the speed you designed. Then try it in
+a simulator and run it on the real robot.
+
+<p align="center">
+  <img src="docs/media/studio.gif" width="49%" alt="Designing a walk in Gait Studio">
+  <img src="docs/media/speeds.gif" width="49%" alt="One designed walk generated at five speeds">
+</p>
+<p align="center">
+  <img src="docs/media/train_sim.gif" width="45%" alt="The trained policy in the training simulator">
+  <img src="docs/media/deploy_sim.gif" width="36%" alt="The exported policy in the robot simulator">
+</p>
+<p align="center"><sub>
+Top: designing the penguin waddle in Gait Studio; the same walk at 0.80, 0.48, 0.30, 0.10
+and 0 m/s. Bottom: the trained policy in the training simulator, and the exported policy in
+the robot simulator.
+</sub></p>
+
+- [How it works](#how-it-works)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [1. Design a walk](#1-design-a-walk)
+- [2. Train a policy](#2-train-a-policy)
+- [3. Export it for the robot](#3-export-it-for-the-robot)
+- [4. Try it in the simulator](#4-try-it-in-the-simulator)
+- [5. Run it on the real G1](#5-run-it-on-the-real-g1)
+- [Controls](#controls)
+- [The viewers](#the-viewers)
+- [Limits and troubleshooting](#limits-and-troubleshooting)
+- [For developers](#for-developers)
+
+---
+
+## Overview
+
+Design **one step**: four key poses (Contact, Down,
+Passing, Up), shaped with sliders such as height, lean, knee lift and arm swing, or by moving individual joints on the robot. The other
+step is its mirror image.
+
+From that one step, the tool generates the walk at every slower speed, down to standing
+still, and saves it as a **reference file**. A reinforcement-learning policy then learns to
+follow speed and turn commands while moving like the reference. Reliability is rewarded
+above style: the policy is trained not to slip, drift or fidget. The finished policy is
+exported as an ONNX file, and one program runs it both in a simulator and on the real G1.
+
+```
+ Design            Train              Export            Run
+ gait-studio  ──►  gait-roa      ──►  gait-export  ──►  gait-robot-sim + gait-robot   (simulator)
+ exports/          logs/rsl_rl/       deploy/           gait-robot --robot g1         (real G1)
+ <walk>.npz        .../model_N.pt     <walk>/
+```
+
+---
+
+## Install
+
+You need:
+- Linux.
+- [uv](https://docs.astral.sh/uv/).
+- An NVIDIA GPU for training. Designing a walk and running the simulator don't need one.
+
+```bash
+git clone <this repo> && cd <repo>
+uv sync                     # Python 3.12 and every dependency, including the simulator
+```
+
+Run every command below from the repo root, unless a section says otherwise.
+
+Training logs to [Weights & Biases](https://wandb.ai) by default. Run `uv run wandb login`
+once, or add `--agent.logger tensorboard` to train offline.
+
+---
+
+## Quick start
+
+```bash
+# 1. design: open http://localhost:8080, then File → Export for training → exports/my_walk.npz
+uv run gait-studio --gait gaits/penguin_waddle.yaml
+
+# 2. train (about 4 h on one RTX 4090)
+uv run gait-roa --reference exports/my_walk.npz
+
+# 3. export for the robot, then check the export
+uv run gait-export --reference exports/my_walk.npz \
+    --checkpoint logs/rsl_rl/gait_style_my_walk/<date>_roa_finetune/model_3999.pt
+uv run gait-deploy-check deploy/my_walk
+
+# 4. try it in the simulator: two terminals
+uv run gait-robot-sim deploy/my_walk                 # terminal 1: simulator, viewer at http://localhost:8090
+uv run gait-robot deploy/my_walk --robot sim         # terminal 2: the controller; type keys here
+```
+
+In terminal 2:
+1. Press `i`.
+2. In the simulator viewer, lower **Elastic Band → Length** until the feet touch the floor.
+3. Press `m`.
+4. Untick **Elastic Band → Enabled**.
+5. Press `e` a few times to set a speed, then hold `w` to walk.
+6. Press `o` to stop.
+
+---
+
+## 1. Design a walk
+
+![Gait Studio](docs/media/studio.png)
 
 ```
 uv run gait-studio [--gait gaits/default.yaml] [--port 8080] [--ui-scale 1.2]
 ```
 
-Open the printed URL (default http://localhost:8080).
+Open http://localhost:8080. You edit the **left step**. The right step is its mirror and
+follows automatically.
 
-- [Authoring a walk](#authoring-a-walk)
-- [How one motion becomes every speed](#how-one-motion-becomes-every-speed)
-- [The export file](#the-export-file-npz)
-- [Reading it in training](#reading-it-in-training)
-- [A worked lookup](#a-worked-lookup)
-- [Suggested training setup](#suggested-training-setup)
-- [The gait file](#the-gait-file-gaityaml)
-- [Training](#training)
-- [Limits](#limits)
-- [Code map](#code-map)
-
----
-
-## Authoring a walk
-
-You author one step: the **left step**, phases 0 to 0.5 of the gait cycle. The right step
-is its mirror and can't be edited.
-
-1. **Start from** a saved walk in `gaits/`: default, march, sneak, butt_kicks, high_knees,
-   bouncy or swagger.
-2. Shape it with the **Style** sliders. Each one changes every pose at once, and one drag
-   is one undo step:
+1. **Start from** one of the walks in `gaits/`. There's default, march, sneak, bouncy,
+   swagger, penguin_waddle, catwalk_strut, nutcracker, race_walk, sumo_stomp, zombie_shamble
+   and more.
+2. Shape it with the **Style** sliders. Each slider changes every pose at once:
 
    | Slider | Range | What it does |
    |---|---|---|
    | Height | 45–85 cm | pelvis height (crouch); the feet stay put |
-   | Lean | −20–35° | torso lean at the waist |
-   | Knee lift | −20–110° | how high the swinging thigh lifts (high knees) |
-   | Heel kick | −30–140° | how far the swinging knee folds back (butt kicks) |
+   | Lean | −20–35° | torso lean |
+   | Knee lift | −20–110° | how high the swinging thigh lifts |
+   | Heel kick | −30–140° | how far the swinging knee folds back |
    | Arm swing | 0–170° | arm swing fore and aft |
    | Elbows | −10–125° | elbow bend |
    | Bounce | 0–15 cm | up and down over a step |
@@ -46,382 +131,380 @@ is its mirror and can't be edited.
    | Step length | 5–70 cm | how far each step goes |
    | Step time | 0.25–1 s | how long each step takes |
 
-   **Speed = step length / step time.** You don't set it directly.
-3. Optionally fine-tune individual poses. Click a body part and turn its joint rings, or
-   use the filmstrip: select frames, then **Add to timestep**.
-4. **Watch at** plays the motion slower, down to 0 m/s, to check how it scales.
-5. **File → Save as…**, then **⬇ Export for training…**
+   The walk's top speed is step length ÷ step time.
+3. **Optional:** fine-tune single poses. Click a body part and turn its joint rings.
+4. Check the result. **Watch at** plays the walk at any slower speed, down to standing still.
+   **Walk backwards** plays it in reverse. Problems such as joint limits or jerky joints show
+   up in red on the phase bar, with the joint named.
+5. **File → Save as…** keeps the design as a `.yaml`. **⬇ Export for training…** writes the
+   reference file, `exports/<walk>.npz`.
 
-**Auto step time** (on by default) lengthens the step time when a joint would exceed the
-max joint speed. **Lock planted feet** (on by default) keeps stance feet fixed on the floor
-and solves the legs by inverse kinematics.
+Two options are on by default. **Auto step time** slows the step down when a joint would
+move too fast. **Lock planted feet** keeps the standing foot fixed on the floor.
 
-All File buttons (**Open…**, **Save as…**, **Export for training…**) open your desktop's
-file dialog, starting in the current folder. It uses zenity if installed, otherwise Tk.
-**Open…** accepts a gait `.yaml` or an export `.npz`. An export opens its embedded gait,
-which then saves as the `.yaml` beside it.
+**Open…** also accepts an exported `.npz`, so you can edit the walk inside it again.
 
----
-
-## How one motion becomes every speed
-
-The motion you author walks at its own speed **v₀**. Every slower speed is generated from
-it; nothing faster is generated. The examples use the default gait:
-v₀ = 0.702 m/s, cadence₀ = 0.95 cycles/s.
-
-### Terms
-
-| Term | Meaning | Default gait |
-|---|---|---|
-| step | one foot moving forward and landing | |
-| cycle (stride) | two steps, left then right; the motion repeats every cycle | |
-| cadence | cycles per second | 0.95 (= 114 steps/min) |
-| step time | 1 / (2 · cadence) | 0.53 s |
-| stride length | v / cadence, distance per cycle | 0.74 m |
-| step length | stride length / 2 | 0.37 m |
-| phase | position in the cycle, 0 → 1; 0 = left heel strike, 0.5 = right heel strike | |
-| stance / swing | foot on the ground / in the air | stance = 60 % of the cycle |
-
-### Cadence: an exact rule
-
-```
-cadence(v) = cadence₀ · √( max(v, 0.3) / v₀ )
-```
-
-| v (m/s) | 0 – 0.3 | 0.4 | 0.5 | 0.702 |
-|---|---|---|---|---|
-| cadence | 0.621 (fixed) | 0.717 | 0.802 | 0.95 |
-
-**Above 0.3 m/s,** step length and step rate both shrink with √(v/v₀), so their ratio stays
-constant (people walk this way). The planted feet's fore-aft travel is scaled to the new
-stride. The swing keeps its shape and is shifted to match, and IK re-solves the legs.
-
-**Below 0.3 m/s** (`stand_ramp`), the step rate stays at its 0.3 m/s value. The 0.3 m/s
-motion is blended toward the standing pose by `w = v / 0.3`: joint angles, pelvis, and the
-heel-toe roll. At 0 the robot stands still with both feet flat. The standing pose has level
-soles resting on the floor, so stopping causes no jump.
-
-### Contacts: also exact rules
-
-With `u` = phase since that foot touched down (left: `phase`; right: `(phase − 0.5) % 1`):
-
-```
-foot down   u < liftoff                     (0.6)
-heel down   u < heel_off                    (0.42)
-toe down    foot_flat ≤ u < liftoff         (0.06 ≤ u < 0.6)
-at v = 0    both feet down
-```
-
-```
-phase:   0.0        0.1                 0.5        0.6                  1.0
-left:    |■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■|..... swing .........|
-right:   |■■■■■■■■■■|...... swing ......|■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■|
-         [both down]   [left only]       [both down]   [right only]
-```
-
-The contact pattern is the same at every speed above 0, because timing is a fraction of
-the cycle. At slower speeds the cycle takes longer in seconds, but the pattern doesn't
-change.
+**How slower speeds are made:** slower walking takes shorter *and* slower steps, as
+people's does, with the feet kept planted and the style kept. Below 0.3 m/s the walk fades
+into the standing pose. Turning in place and walking backwards are generated from the same
+step. A separate document will explain this in detail.
 
 ---
 
-## The export file (`.npz`)
+## 2. Train a policy
 
-**⬇ Export for training…** writes **one file** containing only what training needs. Below
-are the default gait's numbers (71 speeds, 9.2 MB, about 8 s to export).
+![The trained policy in the training simulator](docs/media/train_sim.gif)
 
-### Grid
+```
+uv run gait-roa --reference exports/<walk>.npz
+```
 
-| Key | Shape | Contents |
-|---|---|---|
-| `speeds` | (S,) | 0, 0.01, 0.02, … up to v₀, which is always the last row. The last 0.01 point is dropped if it lies within 0.0025 of v₀. Default: 0 … 0.69, 0.702 → **S = 71** |
-| `phase` | (P,) | 0, 0.005, … 0.995 → **P = 200**; column `i` is phase `i / 200` |
+This trains the policy in three stages, one after the other. Each stage writes its own run
+folder in `logs/rsl_rl/gait_style_<walk>/`.
 
-S = number of 0.01 m/s steps from 0 to v₀, plus v₀ itself. It differs per gait: the
-0.853 m/s exaggerated walk has 87, butt kicks (0.514) has 53.
-
-### Pose table: one full pose per (speed, phase), float32
-
-| Key | Shape | Units | Contents |
+| Stage | Run folder | Iterations | What happens |
 |---|---|---|---|
-| `joint_pos` | (S, P, 29) | rad | joint angles, in `joint_names` order |
-| `joint_vel` | (S, P, 29) | rad/s | joint velocities at that speed's cadence |
-| `pelvis_pos` | (S, P, 3) | m | x = forward surge about the steady v·t, y = sway, z = height |
-| `pelvis_quat` | (S, P, 4) | wxyz | pelvis orientation (tilt and twist) |
-| `pelvis_lin_vel` | (S, P, 3) | m/s | pelvis velocity, including the forward speed |
-| `pelvis_ang_vel` | (S, P, 3) | rad/s | pelvis angular velocity |
-| `body_pos` | (S, P, 13, 3) | m | key-body positions **relative to the pelvis** |
-| `body_quat` | (S, P, 13, 4) | wxyz | key-body orientations |
+| teacher | `<date>_roa_teacher` | 6000 | learns the walk with perfect information from the simulator, under random physics, pushes and delays |
+| distill | `<date>_roa_distill` | 1000 | a *student* that sees only what the real robot can sense learns to copy the teacher |
+| fine-tune | `<date>_roa_finetune` | 4000 | the student keeps training on its own |
 
-**Frame.** All values are in the *travel frame*: x along the walking direction, y left,
-z up, floor at z = 0. `body_pos` is pelvis-relative but **not rotated** with the pelvis. A
-reward that compares body positions should rotate the robot's own bodies into its heading
-before comparing.
+The result is the last checkpoint of the fine-tune run, `model_3999.pt`. That's the one
+to export.
 
-**Key bodies** (`body_names`) are the same set mjlab's G1 tracking task uses:
-`left_hip_roll_link`, `left_knee_link`, `left_ankle_roll_link`, `right_hip_roll_link`,
-`right_knee_link`, `right_ankle_roll_link`, `torso_link`, `left_shoulder_roll_link`,
-`left_elbow_link`, `left_wrist_yaw_link`, `right_shoulder_roll_link`, `right_elbow_link`,
-`right_wrist_yaw_link`.
+**Useful options:**
+- `--teacher-iters N`, `--distill-iters N`, `--finetune-iters N` change the stage lengths.
+- `--teacher PATH` or `--student PATH` reuse a finished stage and skip it.
+- Any other option is passed to mjlab's trainer, for example `--env.scene.num-envs 4096`
+  or `--gpu-ids 1`.
 
-**Joints** (`joint_names`) are in MuJoCo qpos order, which matches mjlab's G1 entity:
+**What it learns.** The commands cover:
+- forward speed from standing still up to the walk's top speed;
+- backwards up to half of that, and at most 0.5 m/s;
+- turning up to 0.5 rad/s, also in place.
+
+**Check a policy** before exporting it:
 
 ```
- 0-5   left  hip pitch, hip roll, hip yaw, knee, ankle pitch, ankle roll
- 6-11  right hip pitch, hip roll, hip yaw, knee, ankle pitch, ankle roll
-12-14  waist yaw, roll, pitch
-15-21  left  shoulder pitch, roll, yaw, elbow, wrist roll, pitch, yaw
-22-28  right shoulder pitch, roll, yaw, elbow, wrist roll, pitch, yaw
+GAIT_ROA_STAGE=student uv run gait-eval --reference exports/<walk>.npz --checkpoint <model.pt>
 ```
 
-### Rule numbers (scalars)
+For each speed band it prints the speed and turn the policy reached, falls, how far it was
+from the style, foot slip and drift while standing. The table is also saved as JSON next to
+the checkpoint.
 
-| Key | Default | Used for |
-|---|---|---|
-| `v0` | 0.702 | top speed; commands are clamped to [0, v0] |
-| `cadence0` | 0.95 | cadence at v0 |
-| `stand_ramp` | 0.3 | where the fade to standing starts; cadence floor; contact-weight ramp |
-| `liftoff` | 0.6 | foot leaves the ground at this local phase |
-| `foot_flat` | 0.06 | heel-only contact before this |
-| `heel_off` | 0.42 | heel lifts (rolling onto the toes) here |
+`GAIT_ROA_STAGE=student` tells the tool that the checkpoint is a student. To watch a policy
+in the training simulator, use `gait-play`:
 
-They're stored as float32, so 0.6 reads back as 0.6000000238. The reader rounds them to 6
-decimals.
-
-### Identity
-
-| Key | Contents |
-|---|---|
-| `joint_names` (29), `body_names` (13) | column order |
-| `schema_version` | 2 |
-| `gait_yaml` | the source gait as text; **Open…** this `.npz` to edit it again |
-| `gait_sha256` | fingerprint of `gait_yaml`; record it with a training run to know exactly which motion was imitated |
-
-Nothing else is in the file. There are no clips: a clip at any speed can be generated from
-the table.
+```
+GAIT_ROA_STAGE=student uv run gait-play --reference exports/<walk>.npz --viewer viser --checkpoint-file <model.pt>
+```
 
 ---
 
-## Reading it in training
+## 3. Export it for the robot
 
-`gait_studio.reference.Reference` loads the file onto a device and answers batched queries
-in torch. Each argument can be a scalar or an (N,) tensor, one entry per environment.
+```
+uv run gait-export --reference exports/<walk>.npz --checkpoint <model.pt>   # → deploy/<walk>/
+uv run gait-deploy-check deploy/<walk>
+```
+
+`gait-export` writes a folder that holds everything the robot side needs:
+
+| File | Contents |
+|---|---|
+| `policy.onnx` | the policy network |
+| `policy.yaml` | joint order, gains, default pose, limits, speed range, and the source checkpoint |
+| `robot.mjb` | the robot model for the simulator |
+| `trace.npz` | a short recorded drive from training, for the check |
+| `<walk>.npz` | the reference, for the simulator's reference ghost |
+
+`gait-deploy-check` replays the recorded drive through the robot-side program. It checks
+that every input and output matches training. **Run it after every export.** It exits with
+an error if anything differs.
+
+Every folder in `deploy/` is a policy. The viewers can switch between them while the program
+runs.
+
+---
+
+## 4. Try it in the simulator
+
+### Scripted test, no keyboard needed
+
+```
+uv run gait-robot-sim2sim deploy/<walk> [--viewer 8095]
+```
+
+This hangs the robot on a simulated gantry, starts the policy and releases it. Then it drives
+a fixed route:
+- stand;
+- walk at 0.3, 0.6 and 0.85 m/s;
+- turn while walking;
+- stop;
+- turn in place;
+- walk backwards.
+
+For each part it prints the speed and turn reached, sideways drift, foot slip, steps per
+second and falls. `gait-sim2sim` runs the same route in the training simulator too, for
+comparison.
+
+### Drive it yourself
+
+![The robot simulator](docs/media/deploy_sim_gantry.png)
+
+```
+uv run gait-robot-sim deploy/<walk>                # terminal 1: the simulator, viewer at http://localhost:8090
+uv run gait-robot deploy/<walk> --robot sim        # terminal 2: the controller; type keys here
+```
+
+The simulator works like the real robot: the robot starts hanging from a gantry, and the
+controller is a separate program. Follow the [session order](#session-order) and the
+[controls](#controls).
+
+The simulator's viewer has these folders:
+
+| Folder | Use |
+|---|---|
+| **Elastic Band** | the gantry: **Length** lowers the robot, untick **Enabled** to release it |
+| **Reset** | hangs the robot on the gantry again |
+| **Policy** | the speed bar; **Show reference gait** draws the designed walk as a ghost over the robot; **Deploy → Switch** changes to another policy in `deploy/` |
+
+The controller opens a second viewer on http://localhost:8091. See
+[The viewers](#the-viewers).
+
+---
+
+## 5. Run it on the real G1
+
+> **Not yet tested on a real robot.** Start on the gantry, and keep a hand on the stop key
+> (`o`, or R2 on the remote).
+
+**Before you start:**
+- The robot is powered on and hanging on the gantry.
+- The robot reports **mode_machine 5**. The program refuses to start otherwise.
+- The stock rubber hands are fitted.
+
+The controller runs on the G1's onboard computer (the Jetson). That computer uses its own
+Python 3.10 environment in `robot/`, because the G1's SDK only supports Python 3.10.
+
+**Once, set up the Jetson:**
+
+```bash
+# on your PC: copy the export over (deploy/ isn't in git)
+rsync -a deploy/<walk> <user>@<jetson>:<repo>/deploy/
+
+# on the Jetson
+cd <repo>/robot
+uv sync --extra g1
+uv run --extra g1 python -c "from gait_robot.g1 import load_dds_libs; load_dds_libs(); import unitree_interface; print('OK')"
+```
+
+The robot's SDK comes from [robot/third_party/](robot/third_party/) and installs with
+`uv sync --extra g1`. Don't `pip install unitree-interface`: the package of that name on
+PyPI is a different one.
+
+**Run, on the Jetson:**
+
+```bash
+cd <repo>/robot
+uv run --extra g1 gait-robot ../deploy/<walk> --robot g1
+uv run --extra g1 gait-robot ../deploy/<walk> --robot g1 --remote --record run.npz   # drive with the Unitree remote, record every step
+```
+
+At startup the program takes over from Unitree's own controller. The motors start limp
+(**damp**). To run from a PC wired to the robot instead, add `--interface <name>`: the
+network interface on 192.168.123.x (`ip -4 -br addr`).
+
+---
+
+## Controls
+
+The keys are the same in the simulator and on the real robot. Type them in the terminal
+running `gait-robot`.
+
+| Key | Remote (`--remote`) | Does |
+|---|---|---|
+| `i` | A | **init**: move to the standing pose over 2 s and hold it |
+| `m` | R1 | **policy**: hand over to the policy over 2 s, standing still |
+| `o` | R2 | **damp**: motors go limp. **This is the stop.** R2 overrides every other button. |
+| `w` (hold) | left stick forward | walk forward at the set speed |
+| `s` (hold) | left stick back | walk backwards at the set speed |
+| `e` / ↑, `q` / ↓ | | set speed up / down by 0.05 m/s |
+| `a` / ←, `d` / → (hold) | right stick sideways | turn left / right |
+| space | B | set speed to 0 |
+| Ctrl-C | | quit (motors go limp) |
+
+### Session order
+
+1. `i` while the robot hangs.
+2. Lower the robot until its feet carry its weight.
+3. Check the policy viewer: the drawn robot matches the real one, the gravity arrow points
+   straight down, and the checks are green.
+4. `m`, and wait for "Ramp done".
+5. Release the gantry.
+6. `e` to set a speed, then hold `w` to walk.
+
+### Stopping
+
+- `o` makes the robot go limp, so it sags. Once it's off the gantry, this is the stop.
+- `i` holds the standing pose. That's fine on the gantry, but on the floor the robot can't
+  balance in it and falls.
+- **Automatic stop:** the program goes limp on its own when any of these happens:
+  - a joint moves faster than 12 rad/s, which is flailing (normal walking peaks around
+    8 rad/s);
+  - the control loop stalls for more than 0.1 s;
+  - the robot's state stops arriving.
+- **`m` is refused** while the robot is tilted more than 30°.
+
+### Keys from the browser
+
+In a terminal, a held key stops repeating when you press another one. Letting go of `a`
+while still holding `w` stops the robot, and you have to press `w` again. To avoid this,
+drive from a browser instead:
+1. Tick *Keyboard teleop in the browser* in either viewer.
+2. Click the 3D view, then use the same keys.
+
+If the browser tab loses focus or the connection drops, all keys are released and the robot
+stops.
+
+---
+
+## The viewers
+
+**The simulator viewer** (http://localhost:8090) shows the simulated robot. See
+[Drive it yourself](#drive-it-yourself).
+
+**The policy viewer** (http://localhost:8091) comes from `gait-robot`, in the simulator and
+on the real robot. It shows what the policy *sees*, so you can tell whether it's being fed
+the right data:
+
+| Shows | What to look for |
+|---|---|
+| **Robot** | Drawn only from the joint sensors and the IMU. It should look like the real robot. |
+| **Orange arrow** | Gravity as the policy sees it. It should point **straight down**. |
+| **Blue ghost** ("Show the policy's target") | The pose the policy asks for. Before `m`, the policy already runs, but nothing is sent: you see what it would do. |
+| **Checks** (green / orange / red) | tilt, gyro, joint limits, action size, late or missing data |
+| **Buttons** | Init, Policy, Damp, speed and turn, the same as the keys |
+| **Policy** (folder) | switch to another policy in `deploy/` |
+| **Timing**, **Joints** (folders) | control-loop timing; each joint's action and speed |
+
+On the real robot, `gait-robot` prints one `viewer: http://<ip>:8091` line for each of the
+Jetson's network addresses. Open the one on your network, or tunnel it:
+`ssh -L 8091:localhost:8091 -L 8092:localhost:8092 <user>@<jetson-ip>`. The browser keys use
+port 8092.
+
+`--no-viewer` turns the policy viewer off.
+
+---
+
+## Limits and troubleshooting
+
+**Limits:**
+- **Movement:** forward, backwards and turning only. No sideways walking.
+- **Speed:** forward speed tops out at the designed speed.
+- **Physics:** the designed walk isn't checked for balance or motor torque. The policy
+  learns what's physically possible, so an extreme style may come out toned down.
+- **Crouch:** below about 60 cm pelvis height, the ankles reach their limit. The studio
+  warns you.
+- **Slip:** the simulator slips less than training does, so it can't predict slip on a
+  real floor.
+- **Re-export after code changes:** an exported `.npz` is a snapshot. After the
+  walk-generation code changes, export the walk again before training.
+
+**Running a second simulator.** The simulator and controller talk over ports 5690–5694.
+To run a second pair next to the first:
+1. Put the same `GAIT_LINK_PORT=<base>` (for example 5790) in front of both commands.
+2. Give the simulator another `--port` and `--keys-port`.
+3. Give `gait-robot` another `--viewer-port`.
+
+---
+
+## For developers
+
+### Code map
+
+| Path | Role |
+|---|---|
+| `gait_studio/app.py`, `editor.py`, `dialogs.py` | the browser app (viser), editing and undo, file dialogs |
+| `gait_studio/engine.py` | one step → the walk at any speed |
+| `gait_studio/gait.py` | the `gait.yaml` format |
+| `gait_studio/export.py`, `reference.py` | writes the reference `.npz`; reads it in training (torch) |
+| `gait_studio/rl/task.py` | the training environment (built on mjlab's G1 velocity task): commands, rewards |
+| `gait_studio/rl/style_rewards.py`, `trust_rewards.py` | style and reliability rewards |
+| `gait_studio/rl/sim2real.py`, `roa.py` | randomised physics and delays; the three training stages |
+| `gait_studio/rl/cli.py`, `evaluate.py`, `export.py`, `sim2sim.py` | gait-train, gait-roa, gait-play, gait-eval, gait-export, gait-sim2sim |
+| `robot/gait_robot/runtime.py` | the 50 Hz control loop, policy inputs, modes and safety stops |
+| `robot/gait_robot/robot.py`, `viewer.py`, `switch.py` | gait-robot, its viewer, policy switching |
+| `robot/gait_robot/g1.py` | the real G1 connection |
+| `robot/gait_robot/sim.py`, `link.py` | gait-robot-sim and its link to the controller |
+| `robot/gait_robot/check.py`, `sim2sim.py` | gait-deploy-check, gait-robot-sim2sim |
+| `gaits/` | saved walks |
+| `exports/`, `deploy/`, `logs/` | references, robot exports and training runs (all git-ignored) |
+
+`gait-train --reference <npz> [mjlab options]` trains a single stage. It's mainly for
+experiments, because its policy uses simulator-only information and can't run on the robot.
+
+```
+uv run pytest                    # repo root
+cd robot && uv run pytest        # robot side (a fake SDK, no robot needed)
+```
+
+### The reference file (`exports/<walk>.npz`)
+
+It holds a full-body pose for every speed (0.01 m/s apart, up to the top speed) at 200
+points of the gait cycle:
+- joint angles and velocities;
+- pelvis position, orientation and velocity;
+- 13 key bodies relative to the pelvis.
+
+It also holds:
+- the contact timing for each speed;
+- a stepping-in-place cycle for turning;
+- the source `gait_yaml` with its SHA-256.
+
+Values are in the walking frame: x forward, y left, z up, with the floor at z = 0.
 
 ```python
 from gait_studio.reference import Reference
 
-ref = Reference("exports/my_walk.npz", device="cuda")
-
-ref.speed_range                    # (0.0, v0)
-ref.cadence(v)                     # (N,) cycles/s, exact rule
-ref.contact(v, phase)              # (N, 2) bool [left, right], exact rule
-ref.heel_contact(v, phase)         # (N, 2) bool
-ref.toe_contact(v, phase)          # (N, 2) bool
-ref.contact_weight(v)              # (N,) min(v / stand_ramp, 1)
-ref.lookup(v, phase)               # dict of (N, ...) tensors, one per pose-table field
-ref.joint_names, ref.body_names, ref.gait_yaml, ref.gait_sha256
+ref = Reference("exports/my_walk.npz", device="cuda")   # arguments: scalars or (N,) tensors
+phase = (phase + ref.cadence(v) * dt) % 1.0
+target = ref.lookup(v, phase)          # dict of (N, ...) tensors: joint_pos, body_pos, pelvis_quat, ...
+feet = ref.contact(v, phase)           # (N, 2) bool, left / right foot down
 ```
 
-**`lookup`** interpolates each field from four table entries:
-
-1. **Speed:** the two rows around v, weight `ws = (v − speeds[i]) / (speeds[i+1] − speeds[i])`.
-   v is clamped to [0, v0].
-2. **Phase:** the two columns around `phase · 200`, weight `wp` = its fractional part. Column
-   199 blends into column 0, because the cycle repeats.
-3. `value = (1−ws)(1−wp)·c₀₀ + (1−ws)·wp·c₀₁ + ws(1−wp)·c₁₀ + ws·wp·c₁₁`
-4. **Quaternions** are flipped to the same hemisphere, blended and re-normalised.
-
-**Cost:** about 2 ms on CPU for 4096 environments (lookup, contacts and cadence together).
-
-**Accuracy:** checked against the generator run exactly at in-between speeds (0.005, 0.155,
-0.337, 0.508 m/s, …), the worst joint error is under 0.05°.
-
----
-
-## A worked lookup
-
-Default gait, one robot commanded to **0.337 m/s**, previous phase 0.2000, dt = 0.02 s.
-
-```
-cadence = 0.95 · √(0.337 / 0.702) = 0.6582 cycles/s
-phase   = 0.2000 + 0.6582 · 0.02  = 0.2132
-
-speed:  0.337 lies between rows 0.33 and 0.34            → ws = 0.7
-phase:  0.2132 · 200 = 42.64 → columns 42 (0.210), 43 (0.215) → wp = 0.64
-```
-
-Left knee (rad):
-
-```
-                 phase 0.210   phase 0.215
-speed 0.33         0.8418        0.8371
-speed 0.34         0.8414        0.8368
-
-at 0.210:  0.3·0.8418 + 0.7·0.8414 = 0.84152
-at 0.215:  0.3·0.8371 + 0.7·0.8368 = 0.83689
-result:    0.36·0.84152 + 0.64·0.83689 = 0.8386 rad (48.05°)
-generator run exactly at 0.337: 0.8386
-```
-
-Contacts at phase 0.2132: left `u = 0.2132 < 0.6` → down; right `u = 0.7132 ≥ 0.6` → in the
-air. So `[True, False]`, with weight `min(0.337 / 0.3, 1) = 1`.
-
----
-
-## Suggested training setup
-
-This is a starting point, not a tested recipe.
-
-**Per environment, every control step (50 Hz, dt = 0.02 s):**
-
-```python
-phase = (phase + ref.cadence(cmd_v) * dt) % 1.0
-tgt   = ref.lookup(cmd_v, phase)
-foot  = ref.contact(cmd_v, phase)
-w_c   = ref.contact_weight(cmd_v)
-```
-
-**Commands.** At reset, sample `cmd_v` uniformly in `[0, v0]`, and resample it now and
-then during the episode. The phase keeps running when the speed changes: only its rate
-changes, so the reference morphs smoothly. Start each episode at a random phase.
-
-**Observations:** the usual proprioception (joint positions and velocities, projected
-gravity, base angular velocity, last action), plus `cmd_v`, `sin(2π·phase)` and
-`cos(2π·phase)`. Use sin/cos rather than phase itself, because phase jumps from 0.999 back
-to 0.
-
-**Rewards** (exponential kernels `exp(−error² / σ²)` are typical):
-
-| Term | Compare |
-|---|---|
-| joint pose | `joint_pos` vs `tgt["joint_pos"]` |
-| joint velocity | `joint_vel` vs `tgt["joint_vel"]` (small weight) |
-| key bodies | robot body positions relative to its pelvis, rotated into its heading, vs `tgt["body_pos"]` |
-| pelvis height and tilt | pelvis z vs `tgt["pelvis_pos"][..., 2]`; roll and pitch from `tgt["pelvis_quat"]` |
-| speed | base forward velocity vs `cmd_v` |
-| contacts | measured foot contact vs `foot`, **multiplied by `w_c`**, so at a standstill the policy isn't pushed into tiny shuffle steps |
-
-**Standing.** At `cmd_v = 0` every target is the same still pose with both feet down.
-
----
-
-## The gait file (`gait.yaml`)
-
-Schema 2 holds one motion:
+### The gait file (`gaits/<walk>.yaml`)
 
 ```yaml
 schema_version: 2
 robot: unitree_g1_mjlab
 symmetric: true                # keyframes cover the left step; the right is mirrored
 motion:
-  speed: 0.702                 # m/s, measured from the poses (not set directly)
-  cadence: 0.95                # cycles/s
-  timing:                      # fractions of the cycle
-    liftoff: 0.6               # foot leaves the ground
-    foot_flat: 0.06            # heel → flat
-    heel_off: 0.42             # heel lifts
-    heel_strike_angle: 0.15    # rad, toe up at touchdown
-    toe_off_angle: 0.3         # rad, toe down at liftoff
+  speed: 0.702                 # m/s, measured from the poses
+  cadence: 0.95                # gait cycles per second
+  timing: {liftoff: 0.6, foot_flat: 0.06, heel_off: 0.42, heel_strike_angle: 0.15, toe_off_angle: 0.3}
   keyframes:                   # phases in [0, 0.5)
   - phase: 0.0
-    label: contact             # contact / down / passing / up, or in-between
+    label: contact             # contact / down / passing / up, or an in-between
     pelvis: {dx: 0.0, y: 0.0, z: 0.75, roll: 0.0, pitch: 0.02, yaw: 0.0}
     joints: {left_hip_pitch_joint: -0.34, ...}   # all 29, rad
 ```
 
-`dx` is the pelvis' fore-aft offset from steady motion at the speed: world x = v·t + dx.
-Older schema 1 files (`anchors:`, several motions) still open: the motion nearest 0.7 m/s
-is kept, and they save as schema 2.
+### The robot side
 
----
+`robot/` is its own package (`gait_robot`). It runs on Python 3.10, because the G1's SDK
+needs it. The main environment installs it too, without the SDK, so the simulator commands
+run from the repo root.
 
-## Training
+Every 20 ms, `runtime.run` does four things:
+1. Reads the robot's state: joint positions and velocities, IMU orientation and gyro.
+2. Builds the policy's input: the last 17 readings of the sensors and of the policy's own
+   actions, plus the command and the gait phase. That's 1586 numbers, in `policy.yaml`
+   order.
+3. Runs the ONNX policy.
+4. Sends joint targets with the gains in `policy.yaml`. The motor drivers run the PD loop.
 
-`gait_studio/rl/` trains a G1 locomotion controller in the style of an export, with mjlab
-(MuJoCo Warp + rsl_rl PPO), then drives it from the keyboard. Training needs an NVIDIA GPU.
-Device and environment count are options, not fixed (`--gpu-ids`, `--env.scene.num-envs`).
-
-```
-uv run gait-train  --reference exports/my_walk.npz [--agent.max-iterations 10000 ...]
-uv run gait-roa    --reference exports/my_walk.npz [--teacher-iters 10000 ...]
-uv run gait-eval   --reference exports/my_walk.npz [--checkpoint PATH]
-uv run gait-teleop --reference exports/my_walk.npz [--checkpoint PATH]
-uv run gait-play   --reference exports/my_walk.npz --viewer viser --checkpoint-file PATH
-```
-
-- **gait-train:** everything after `--reference` goes to mjlab's `train` unchanged. Logs and
-  checkpoints go to `logs/rsl_rl/gait_style_<export>/`. Metrics go to wandb, project
-  `gait-style`, tagged with the export's name and fingerprint (`--agent.logger tensorboard`
-  for offline).
-- **gait-roa:** the full step-16 training for a real G1, in one go:
-  - **Teacher** (10000 iterations): sees the simulator's true velocity, with command delay and
-    randomised physics.
-  - **Distill** (1500): a student with only the robot's own sensors and 0.34 s of history
-    learns to act like the teacher.
-  - **Fine-tune** (7000): PPO on the student.
-
-  Each stage is a gait-train run (`roa_teacher`, `roa_distill`, `roa_finetune`) and hands its
-  checkpoint to the next. `--teacher PATH` / `--student PATH` reuse a finished stage;
-  options after these go to every gait-train run. To play, drive or evaluate the result, put
-  `GAIT_ROA_STAGE=student` in front of gait-teleop / gait-eval / gait-play.
-- **gait-eval:** rolls a checkpoint (default: the newest for that export) out at fixed
-  commands and prints, per speed band, the achieved speed and turn, falls, the style error
-  (joint degrees, key-body cm, pelvis height, contact match) and standing foot drift.
-  The table is also saved as JSON beside the checkpoint.
-- **gait-teleop:** one robot in the browser viewer, camera following it, keyboard in
-  control:
-
-  | Key | Does |
-  |---|---|
-  | ↑ / W | speed + 0.05 m/s per press (kept, like cruise control; up to v0) |
-  | ↓ / S | speed − 0.05 m/s per press (down to 0: stands still) |
-  | ← / A, → / D | turn left / right while held (0.5 rad/s) |
-  | Space | stop |
-
-  The robot eases into a new speed at 0.5 m/s². The Twist panel's sliders show and also
-  set the command. The blue ghost is the reference the robot was trained to match.
-
-### What the controller learns
-
-| Step | Adds |
-|---|---|
-| 1 | task from mjlab's G1 flat velocity task: forward speed 0..v0 (from the export), turning ±0.5 rad/s, 20 % standing still; mjlab's gait-shaping rewards left out; its pushes, noise and randomisation kept (for a real G1 later) |
-| 2 | `gait` command: per-robot phase clock and reference target (speed eased in at 0.5 m/s²), phase observed as sin/cos, ghost robot and contact markers in the viewer |
-| 3 | style rewards (`style_rewards.py`): joints, key bodies, pelvis height and tilt, contacts; 10 % turn-in-place commands, during which the legs are free and the upper body keeps its style; hip yaw free while turning |
-| 4 | `gait-eval` |
-| 5 | keyboard teleop (`teleop.py`) and `gait-teleop` |
-
----
-
-## Limits
-
-- **Forward walking and turning only,** from 0 to the authored speed, turning up to
-  ±0.5 rad/s. No sideways or backwards walking. Turning in place doesn't follow the style's
-  legs (the reference stands still at 0 m/s); the upper body keeps it.
-- **The reference is kinematic.** Feet are locked to the floor and joints are kept within
-  soft limits, but balance and torques are not checked. The policy learns what's
-  physically possible.
-- **Deep crouches** below about 60 cm pelvis height reach the ankle pitch limit. The app
-  warns and names the joint.
-- **After changing the generator code, re-export.** An export is a frozen snapshot: that's
-  what makes training runs reproducible.
-
----
-
-## Code map
-
-| File | Role |
-|---|---|
-| `gait_studio/app.py` | the browser app (viser) |
-| `gait_studio/editor.py` | edits, undo/redo, Style controls |
-| `gait_studio/engine.py` | keyframes → motion; `motion_at_speed`, `cadence_at`, foot-lock solver |
-| `gait_studio/gait.py` | `gait.yaml` model, validation, contact timing |
-| `gait_studio/export.py` | builds and writes the export `.npz` |
-| `gait_studio/reference.py` | training-side reader (torch) |
-| `gait_studio/dialogs.py` | native Open / Save dialogs |
-| `gaits/` | saved walks |
-| `exports/` | git-ignored place for exports (`*.npz` is ignored everywhere) |
-
-```
-uv run pytest          # 206 tests, ~3 min
-```
+The real robot and the simulator plug in as backends with the same `read` / `send`
+interface. The real robot's is [g1.py](robot/gait_robot/g1.py). The simulator's is
+[link.py](robot/gait_robot/link.py), which talks to [sim.py](robot/gait_robot/sim.py) over
+ZMQ.

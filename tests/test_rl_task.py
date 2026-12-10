@@ -1225,8 +1225,8 @@ def test_gait_roa_chains_the_stages(reference, monkeypatch, tmp_path):
                                       "--distill-iters", "7", "--gpu-ids", "0"])
     cli.roa()
     t, d = str(tmp_path / "roa_teacher.pt"), str(tmp_path / "roa_distill.pt")
-    assert calls == [("teacher", None, None, "10000", "0"), ("distill", t, None, "7", "0"),
-                     ("finetune", t, d, "7000", "0")]
+    assert calls == [("teacher", None, None, "6000", "0"), ("distill", t, None, "7", "0"),
+                     ("finetune", t, d, "4000", "0")]
     calls.clear()
     monkeypatch.setattr(sys, "argv", ["gait-roa", "--reference", str(reference),
                                       "--teacher", t, "--student", d])

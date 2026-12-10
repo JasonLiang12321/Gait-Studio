@@ -16,6 +16,8 @@ Writes to OUT:
   rotor inertia, contacts exactly as trained), for its MuJoCo stand-in (robot/gait_robot/sim.py).
 - trace.npz: a scripted 15 s drive in the training env (record_trace) with what the robot
   measured, the keys, and each observation and action, for gait-deploy-check.
+- <reference>.npz: the export the policy was trained on (copied), for gait-robot-sim's
+  reference ghost (found here first; policy.yaml's source names it, with its gait_sha256).
 
 The policy must see only what a G1 measures (the student: GAIT_ROA_STAGE=student, the
 default here); a term the robot cannot provide (base linear velocity) stops the export.
@@ -26,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 from dataclasses import asdict
 from pathlib import Path
 
@@ -311,6 +314,10 @@ def export(reference: Path, checkpoint: Path, out: Path, device: str | None = No
     obs_dim = int(env.observation_manager.group_obs_dim["actor"][0])
     export_onnx(runner, obs_dim, out / "policy.onnx")
     (out / "policy.yaml").write_text(to_yaml(conf))
+    # the reference beside it (policy.yaml's source.reference): gait-robot-sim's reference
+    # ghost finds it in the deploy folder itself
+    if Path(reference).resolve() != (out / Path(reference).name).resolve():
+        shutil.copy2(reference, out / Path(reference).name)
     save_robot_model(env, out / "robot.mjb")
     diff = check_onnx(env, venv, policy, out / "policy.onnx")
     record_trace(env, policy, conf, out / "trace.npz")
