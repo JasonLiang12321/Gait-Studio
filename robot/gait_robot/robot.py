@@ -28,9 +28,6 @@ at runtime, to the robot stack's own estimate: --odom-topic (default /g1/odom), 
 nav_msgs/Odometry topic read straight off DDS (ros_odom.py: no ROS install, nothing to
 source; needs cyclonedds, the g1 extra), on --odom-domain-id (ROS_DOMAIN_ID).
 
-The viewers' "Decoupled arms (WBC)" folder hands the arm joints to sliders while the policy
-keeps the legs (runtime.ArmOverride).
-
 The viewer's Policy folder (and gait-robot-sim's) switches to another export under the same deploy folder (switch.py:
 commands 0, the robot brought to a stand, the new policy ramped in).
 
@@ -303,7 +300,7 @@ def main() -> None:
         if a.robot == "g1":  # on the robot: its own addresses, to open from the laptop
             hosts = [ip for _, ip in local_ips()] or None
         viewer = Viewer(a.export_dir, pol, a.viewer_port, remote=a.remote, hosts=hosts,
-                        switcher=switcher, arms=ctl.arms, goto=ctl.goto)
+                        switcher=switcher, goto=ctl.goto)
     inputs = Remote(backend) if a.remote else Keyboard()
     switcher.events = Events(inputs, viewer)  # commands 0 while switching
     events = switcher
@@ -319,8 +316,6 @@ def main() -> None:
             if isinstance(msg.get("goto"), dict):  # the sim viewer's Go to distance
                 ctl.goto.request(**{k: v for k, v in msg["goto"].items()
                                     if k in ("distance", "speed", "stop", "source")})
-            if isinstance(msg.get("arms"), dict):  # the sim viewer's Decoupled arms
-                ctl.arms.request(**{k: v for k, v in msg["arms"].items() if k in ("on", "q", "mask")})
             if msg.get("switch"):
                 why = switcher.request(msg["switch"])
                 if why:

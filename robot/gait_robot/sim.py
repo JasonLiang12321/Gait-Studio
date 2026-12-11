@@ -18,10 +18,9 @@ Its "Keyboard teleop in the browser" sends this window's keys to gait-robot (as 
 own viewer does; browser_keys.py). "Policy (gait-robot)" shows gait-robot's speed bar and
 draws the reference gait at the policy's gait clock as a ghost over the robot (sim_overlay.py;
 the export's reference is found automatically, or --reference), and switches gait-robot to
-another export under the same deploy folder (Switch: link.py's policy_ctl). "Decoupled arms
-(WBC)" sends its checkbox and arm sliders to gait-robot the same way (runtime.ArmOverride),
-and "Go to distance" its Execute / Stop (odometry.GoTo), shown with the distance really
-walked (the simulator's ground truth) beside the odometry's.
+another export under the same deploy folder (Switch: link.py's policy_ctl). "Go to
+distance" sends its Execute / Stop the same way (odometry.GoTo), shown with the distance
+really walked (the simulator's ground truth) beside the odometry's.
 --record saves the ground truth (pelvis pose, feet) at 50 Hz when the program stops.
 --publish-odom /g1/odom publishes the ground-truth pelvis pose as a ROS 2 nav_msgs/Odometry
 topic on DDS at 50 Hz (ros_odom.py; needs cyclonedds): a stand-in for the robot stack's
@@ -162,8 +161,6 @@ def serve(export_dir: Path, viewer_port: int | None, noslip: int | None = None,
                 for name in gui.switch_requests():  # (sent from this loop: zmq is one-thread)
                     if not link.policy_request(switch=name):
                         print(f"switch to {name}: gait-robot is not connected")
-                for msg in gui.arm_requests():
-                    link.policy_request(arms=msg)
                 for msg in gui.goto_requests():
                     if not link.policy_request(goto=msg):
                         print("go to distance: gait-robot is not connected")
@@ -231,16 +228,12 @@ class _Viewer:
 
             import yaml
 
-            from gait_robot.arm_panel import ArmPanel, from_policy_yaml
-
-            self._arm_lock = threading.Lock()
-            self._arm_msgs: list[dict] = []
-            cfg = yaml.safe_load((Path(export_dir) / "policy.yaml").read_text())
-            self.arm_panel = ArmPanel(gui, *from_policy_yaml(cfg), send=self._arms)
             from gait_robot.goto_panel import GoToPanel
 
+            cfg = yaml.safe_load((Path(export_dir) / "policy.yaml").read_text())
             top = next((t["max_speed"] for t in cfg["observation"].values()
                         if t.get("type") == "twist_command"), 0.7)
+            self._goto_lock = threading.Lock()
             self._goto_msgs: list[dict] = []
             self._goto_start: tuple[int, np.ndarray, float] | None = None  # id, xy, yaw
             self.goto_panel = GoToPanel(gui, send=self._goto, max_speed=top)
@@ -260,19 +253,15 @@ class _Viewer:
             self.enabled.value, self.length.value = s.band_on, s.band_len
         self._shown = (s.band_on, s.band_len)
 
-    def _arms(self, **msg) -> None:
-        with self._arm_lock:
-            self._arm_msgs.append(msg)
-
     def _goto(self, **msg) -> None:
-        with self._arm_lock:
+        with self._goto_lock:
             self._goto_msgs.append(msg)
 
     def goto_requests(self) -> list[dict]:
         """Go to distance's Execute / Stop, for the simulator's loop to send."""
-        if not hasattr(self, "_arm_lock"):
+        if not hasattr(self, "_goto_lock"):
             return []
-        with self._arm_lock:
+        with self._goto_lock:
             out, self._goto_msgs = self._goto_msgs, []
         return out
 
@@ -288,14 +277,6 @@ class _Viewer:
             self._goto_start = (st["id"], d.qpos[:2].copy(), yaw)
         _, xy0, yaw0 = self._goto_start
         return float((d.qpos[:2] - xy0) @ (np.cos(yaw0), np.sin(yaw0)))
-
-    def arm_requests(self) -> list[dict]:
-        """Decoupled-arms changes from the sliders, for the simulator's loop to send."""
-        if not hasattr(self, "_arm_lock"):
-            return []
-        with self._arm_lock:
-            out, self._arm_msgs = self._arm_msgs, []
-        return out
 
     def switch_requests(self) -> list[str]:
         return self.policy.take_requests() if self.policy is not None else []

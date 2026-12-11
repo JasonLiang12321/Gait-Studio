@@ -17,8 +17,6 @@ it, and whether the inputs look sane -- in the browser (http://localhost:8091).
   guard's last trip (runtime.Controller) -- green, orange, red.
 - Policy: which export is running; pick another under the same deploy folder and Switch
   (switch.py: commands 0, brought to a stand, the new one ramped in). Orange while switching.
-- Decoupled arms (WBC): a checkbox and one slider per arm joint; the arms follow the
-  sliders, the legs and waist the policy (runtime.ArmOverride, arm_panel.py).
 - Go to distance: walk a set distance straight ahead on leg odometry (odometry.py,
   goto_panel.py), Execute / Stop, and how far it has come.
 - Controls: the same as the keys (Init / Policy / Damp, walk / walk back, set speed, turn),
@@ -133,14 +131,13 @@ class Viewer:
     `__call__(t)` is an events source like the keyboard's: (mode, Input, source)."""
 
     def __init__(self, export_dir: Path, policy, port: int, remote: bool = False,
-                 hosts: list[str] | None = None, switcher=None, arms=None, goto=None):
+                 hosts: list[str] | None = None, switcher=None, goto=None):
         import mujoco
         import viser
 
         self.mj = mujoco
         self.pol = policy
         self.switcher = switcher
-        self.arms = arms  # runtime.ArmOverride: the "Decoupled arms" sliders
         self.goto = goto  # odometry.GoTo: the "Go to distance" folder
         if switcher is not None:
             switcher.on_switch.append(lambda p: setattr(self, "pol", p))
@@ -446,12 +443,6 @@ class Viewer:
             self.goto_panel = GoToPanel(gui, send=self.goto.request, max_speed=top,
                                         sources=tuple(self.goto.sources),
                                         source=self.goto.source)
-        if self.arms is not None:
-            from gait_robot.arm_panel import ArmPanel
-
-            a = self.arms
-            self.arm_panel = ArmPanel(gui, a.names, a.lo, a.hi, self.pol.default_pos[a.idx],
-                                      send=a.request)
         self.show_ghost = gui.add_checkbox("Show the policy's target (blue)", initial_value=False)
         with gui.add_folder("Status"):
             self.panel = gui.add_html(f"<div style='{FONT}'>waiting for the robot</div>")
