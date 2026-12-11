@@ -76,7 +76,7 @@ Run commands from the repo root unless a section says otherwise. Training logs t
 # 1. design: open http://localhost:8080, then File → Export for training → exports/my_walk.npz
 uv run gait-studio --gait gaits/penguin_waddle.yaml
 
-# 2. train (about 4 h on one RTX 4090)
+# 2. train (about 4 h on one RTX 4090, see Train a policy)
 uv run gait-roa --reference exports/my_walk.npz
 
 # 3. export for the robot, then check the export
@@ -155,6 +155,17 @@ Three runs, one after the other, each in its own folder under `logs/rsl_rl/gait_
 | fine-tune | `<date>_roa_finetune` | 4000 | the student keeps training on its own |
 
 Export the fine-tune run's last checkpoint, `model_3999.pt`.
+
+**Training time** with the defaults (8192 robots, one RTX 4090, measured on five gaits):
+
+| Run | Time |
+|---|---|
+| teacher | ~2 h (up to 2 h 25 min) |
+| distill | ~16 min |
+| fine-tune | ~1 h 45 min |
+| **total** | **~4 h** |
+
+Fewer robots (`--env.scene.num-envs`) or a smaller GPU take longer.
 
 - `--teacher-iters N`, `--distill-iters N`, `--finetune-iters N` change the run lengths.
 - `--teacher PATH` / `--student PATH` reuse a finished run and skip it.
