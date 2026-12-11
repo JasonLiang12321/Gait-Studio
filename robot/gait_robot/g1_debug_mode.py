@@ -1,12 +1,15 @@
-"""Switch the G1 to debug mode: release Unitree's own motion controller (MotionSwitcherClient
-CheckMode / ReleaseMode until none is active, RELEASE_DELAY s apart), as ~/sim2real's
-rl_policy/robot_io/g1_debug_mode.py.
-
-Run as its own short-lived process before unitree_interface is imported (g1.G1Backend does
-this): unitree_sdk2py's DDS participant and unitree_interface's cannot both initialise in
-one process on the G1 (~/sim2real's G1 setup runbook).
+"""Switch the G1 to debug mode: release Unitree's own motion controller so the policy can drive
+the motors.
 
     python -m gait_robot.g1_debug_mode --interface enP8p1s0 [--domain-id 0]
+
+Asks MotionSwitcherClient which controller is active and releases it, RELEASE_DELAY s apart,
+until none is. Runs as its own short-lived process before unitree_interface is imported
+(g1.G1Backend starts it): unitree_sdk2py's DDS participant and unitree_interface's cannot
+both initialise in one process on the G1.
+
+Connected to:
+    used by  g1.py, which runs it as a subprocess
 """
 
 from __future__ import annotations

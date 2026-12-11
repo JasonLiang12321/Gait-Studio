@@ -1,6 +1,15 @@
-"""Gait data model, `gait.yaml` I/O, validation and contact timing (contracts A3-A7).
+"""The gait file format: data model, gait.yaml read / write, validation and contact timing.
 
-Import-cheap: depends only on numpy + yaml, never on mujoco/mjlab/viser.
+A Gait holds a motion (Anchor): the left step's poses (Keyframe) and its foot timing
+(Timing). The contact rules give, for any point of the cycle, which part of each foot is on
+the floor and where the key poses fall. validate() checks a gait before it is used or saved.
+
+Connected to:
+    uses     g1.py (joint names)
+    used by  every editor module: app.py, editor.py, engine.py, defaults.py, export.py
+
+
+Depends only on numpy and yaml, so it imports quickly anywhere.
 """
 
 from __future__ import annotations

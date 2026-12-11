@@ -1,19 +1,25 @@
-"""Gait editing model (Goal 3). Headless and testable; the viewer only calls into this.
+"""The gait editing model behind Gait Studio: every edit, its checks, and undo / redo.
 
-Rules (follow from contracts A5, A6 and A8):
-- Only authored left-step keyframes (phase in [0, 0.5)) are edited. Mirrored keyframes are
-  read-only views of their source.
-- A foot is editable in a keyframe if it is in swing there, or if the keyframe sits exactly at
-  that foot's touchdown (that pose defines where the foot lands). In every other stance
-  keyframe the engine's pivot lock decides the foot, so its handle is locked.
-- Each step has the four key poses (contact, down, passing, up). Their phases come from the
-  contact timing (`gait.key_pose_phases`) and follow every timing edit; they can't be deleted
-  or moved. Extra keyframes ("in-betweens") can be added, moved and deleted freely.
-- A keyframe marked `follows` (every pose of a new stride but Contact) copies the previous
-  keyframe, re-planted, after every edit, until it's edited itself: each pose starts where the
-  one before it ended.
-- Every edit is validated; a failed edit leaves the gait untouched. Each call is one undo step,
-  except a drag (begin_drag ... end_drag), which is one step in total.
+It has no viewer, so it can be tested on its own; the app only calls into GaitEditor.
+
+Rules it enforces:
+- Only the left step's poses (phase 0 .. 0.5) are edited; the right step's are mirrored
+  views of them.
+- A foot can be moved in a pose only while it is in the air, or at the moment it lands (that
+  pose decides where it lands). Everywhere else the foot is planted and locked.
+- Each step has four key poses (Contact, Down, Passing, Up). Their timing follows the contact
+  timing (gait.key_pose_phases); they cannot be deleted or moved. In-betweens can be added,
+  moved and deleted freely.
+- A pose marked `follows` copies the pose before it (re-planted) after every edit, until it is
+  edited itself, so each new pose starts where the one before ended.
+- Every edit is validated; a failed edit leaves the gait unchanged. Each call is one undo
+  step, and a whole drag (begin_drag .. end_drag) is one step.
+
+Connected to:
+    uses     gait.py (the data it edits), engine.py (re-solves and checks each edit), ik.py +
+             robot.py (foot / hand drags), export.py (reads the gait
+             stored in an export)
+    used by  app.py, which only calls GaitEditor
 """
 
 from __future__ import annotations

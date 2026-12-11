@@ -1,26 +1,31 @@
 """Trust rewards: the robot does exactly what it is told, and nothing else.
 
-Not falling is not enough: a policy that slips, drifts sideways, veers or fidgets when told
-to stand is not one to trust. These terms reward reliability directly, and are weighted to
-win over the style terms where the two conflict.
+Not falling is not enough: a policy that slips, drifts sideways, veers or fidgets when told to
+stand is not one to trust. These terms reward reliability directly, and are weighted to win
+over the style terms where the two conflict.
 
-Each is a kernel in [0, 1]:
+Kernels in [0, 1]:
 
   standing_still   speed 0 and no turn: every joint still              (always 1 otherwise)
-  no_slip          feet on the ground don't slide (gaussian or l1)      (always on)
-  holds_line       averaged over ~1 s, no sideways drift / no veering   (always on)
-  follows_turn     yaw rate vs the commanded turn plus the reference's own hip twist
-                   (used for turn tracking instead of mjlab's, which also counts roll /
-                   pitch rates and the authored twist as error)
-  follows_speed    step 17: pelvis velocity vs the command plus the reference's own bounce,
-                   sway and surge (instead of mjlab's speed tracking)
-and penalties, each minus the reference's own: angular_momentum_vs_reference (step 17),
-action_rate_vs_reference (17b) and torso_ang_vel_vs_reference (17c).
+  no_slip          feet on the ground do not slide (gaussian or l1)     (always on)
+  holds_line       averaged over ~1 s, no sideways drift and no veering (always on)
+  follows_turn     yaw rate against the commanded turn plus the reference's own hip twist
+                   (replaces mjlab's, which also counts roll / pitch rates and the authored
+                   twist as error)
+  follows_speed    pelvis velocity against the command plus the reference's own bounce,
+                   sway and surge (replaces mjlab's speed tracking)
 
-`holds_line` averages because a style may sway the pelvis from side to side within a
-stride; the drift that matters is what is left after averaging over strides (two 1 s
-averages in series: a ±10 cm/s sway at one stride per second leaves ~2.5 mm/s, while a
-steady crab shows in full within a few seconds).
+Penalties, each counting only what exceeds the reference's own motion:
+angular_momentum_vs_reference, action_rate_vs_reference, torso_ang_vel_vs_reference.
+
+holds_line averages because a style may sway the pelvis from side to side within a stride;
+the drift that matters is what is left after averaging over strides (two 1 s averages in
+series: a ±10 cm/s sway at one stride per second leaves ~2.5 mm/s, while a steady crab shows
+in full within a few seconds).
+
+Connected to:
+    uses     gait_command.py (the reference's own motion), style_rewards.py (kernels)
+    used by  task.py (TRUST_REWARDS)
 """
 
 from __future__ import annotations

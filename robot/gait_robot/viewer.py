@@ -1,32 +1,35 @@
-"""gait-robot's viewer: the robot as the policy measures it, what the policy would do with
-it, and whether the inputs look sane -- in the browser (http://localhost:8091).
+"""gait-robot's browser viewer (http://localhost:8091): the robot as the policy measures it,
+what the policy would do, and whether its inputs look sane.
 
-- Solid robot: drawn only from what the policy receives, the joint encoders and the IMU
+- Solid robot: drawn only from what the policy receives -- joint encoders and IMU
   orientation. If it does not look like the real robot (an arm the wrong way, a tilt the
   robot does not have), the policy is being fed wrong data.
-- Orange arrow, from a point ARROW_AHEAD in front of the pelvis (it moves and tilts with
-  the pelvis): gravity as the policy observes it (its projected_gravity
-  input, pelvis frame), turned by the drawn pelvis. It should point straight down; tilted
-  means the policy's gravity input and the IMU orientation disagree (a frame, sign or
-  history-order bug).
-- Blue ghost (off by default, "Show the policy's target"): the pose the policy commands. In damp and init the policy runs on the same
-  measurements without being sent anything (the preview), so you see what it would do
-  before "policy"; in policy mode it is its actual target.
-- Checks: tilt, gyro, joints in range, the size of the policy's action, how far its target
-  is from the measured pose, late / stale steps, whether "policy" would start now and the
-  guard's last trip (runtime.Controller) -- green, orange, red.
-- Policy: which export is running; pick another under the same deploy folder and Switch
-  (switch.py: commands 0, brought to a stand, the new one ramped in). Orange while switching.
-- Go to distance: walk a set distance straight ahead on leg odometry (odometry.py,
-  goto_panel.py), Execute / Stop, and how far it has come.
+- Orange arrow, from a point ARROW_AHEAD in front of the pelvis: gravity as the policy
+  observes it (projected_gravity, pelvis frame), turned by the drawn pelvis. It should point
+  straight down; tilted means the gravity input and the IMU orientation disagree (a frame,
+  sign or history-order bug).
+- Blue ghost ("Show the policy's target", off by default): the pose the policy commands. In
+  damp and init the policy runs on the same measurements without being sent anything (the
+  preview), so it shows what it would do before "policy"; in policy mode it is the target.
+- Checks: tilt, gyro, joints in range, action size, target-to-measured distance, late /
+  stale steps, whether "policy" would start now, and the guard's last trip -- green, orange,
+  red.
+- Policy: the running export; pick another under the same deploy folder and Switch
+  (switch.py). Orange while switching.
+- Go to distance: walk a set distance straight ahead (odometry.py, goto_panel.py).
 - Controls: the same as the keys (Init / Policy / Damp, walk / walk back, set speed, turn),
-  and a green speed bar: the commanded speed, a tick at the set speed, full width the top
-  speed; orange, with "BACK CAP", when walking backwards is held at max_back_speed.
+  and a speed bar: the commanded speed, a tick at the set speed, full width the top speed;
+  orange with "BACK CAP" when walking backwards is held at max_back_speed.
 
 The robot does not know where it is: the pelvis is drawn over the origin, its height set so
-the lowest foot touches the floor (on the gantry it is drawn standing). Plain viser (not
-mjviser, which needs Python >= 3.11) and MuJoCo kinematics on gait-export's robot.mjb.
-Drawing runs in its own thread at VIEW_HZ, off the control loop.
+the lowest foot touches the floor. Plain viser (mjviser needs Python >= 3.11) with MuJoCo
+kinematics on gait-export's robot.mjb. Drawing runs in its own thread at VIEW_HZ, off the
+control loop.
+
+Connected to:
+    uses     runtime.py (state, Controller), switch.py, goto_panel.py, browser_keys.py
+    uses     robot.py's KEY_MODES too
+    used by  robot.py; sim_overlay.py borrows its mesh helpers
 """
 
 from __future__ import annotations

@@ -1,23 +1,26 @@
-"""The speed / turn command ("twist"): mjlab's uniform velocity command, plus
+"""The speed / turn command ("twist"): mjlab's uniform velocity command, with changes for style
+walking.
 
-- a share of commands that turn in place (speed 0, turning), which mjlab's sampler almost
-  never produces (its standing commands don't turn, random speeds are rarely ~0);
-- step 20: the walk-straight share (mjlab's rel_forward_envs) at any speed from 0 to the top
-  speed: mjlab raises those to at least 0.3 m/s (hard-coded), and the random draws pair
-  nearly every slow speed with a turn, so slow straight walking (<= 0.2 m/s, |turn| < 0.02)
-  was ~0.3 % of training and the policies stood still when told 0.05 m/s;
-- step 20b (`exclusive_shares`): every command is exactly one kind, drawn with these shares
-  (mjlab's flags overlap and override each other: 20 % standing came out as 15 %):
+- Exclusive shares (exclusive_shares): every command is exactly one kind, drawn with these
+  shares (mjlab's flags overlap and override each other: 20 % standing came out as 15 %):
       standing          rel_standing_envs        all 0
       turn in place     rel_turn_in_place_envs   speed 0, |turn| in [max/2, max]
       walk straight     rel_forward_envs         speed uniform over the whole range
                                                  (backwards too), no turn
-      slow straight     rel_slow_envs            |speed| uniform in `slow_speed`, backwards
-                                                 with `slow_back_share`, no turn
-      random            the rest                 mjlab's: speed and turn uniform;
-- browser-viewer sliders for only what this task commands: forward speed (-back .. v0) and
-  turning (mjlab's sliders also need a sideways range, which is fixed at 0 here), driven
-  by the keyboard too (teleop.py).
+      slow straight     rel_slow_envs            |speed| uniform in slow_speed, backwards
+                                                 with slow_back_share, no turn
+      random            the rest                 mjlab's: speed and turn uniform
+- Why: mjlab's own sampler almost never turns in place (its standing commands do not turn,
+  random speeds are rarely ~0), raises straight walking to at least 0.3 m/s, and pairs nearly
+  every slow speed with a turn. Slow straight walking was then ~0.3 % of training, and
+  policies stood still when told 0.05 m/s.
+- Browser-viewer sliders for only what this task commands: forward speed (-back .. v0) and
+  turning (mjlab's also need a sideways range, fixed at 0 here), driven by the keyboard too
+  (teleop.py).
+
+Connected to:
+    uses     teleop.py (keyboard on the sliders)
+    used by  task.py (the "twist" command), read by gait_command.py
 """
 
 from __future__ import annotations

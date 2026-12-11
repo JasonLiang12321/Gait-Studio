@@ -1,9 +1,14 @@
-"""The one place that builds the G1 MjModel (contracts A1, A2, A5).
+"""The G1 MuJoCo model, built in one place for the editor, the engine and exports.
 
-The robot is mjlab's G1 compiled through `mjlab.entity.Entity`, so actuators, armature,
-effort limits and collisions match the training task exactly. We only add a floor
-plane and foot landmark sites (heel/toe/sole) derived from the foot collision
-capsules. Sites have no mass and do not change dynamics.
+The robot is mjlab's G1 compiled through mjlab.entity.Entity, so actuators, rotor inertia,
+effort limits and collisions match the training task exactly. Only a floor plane and foot
+landmark sites (heel / toe / sole, from the foot collision capsules) are added; sites have no
+mass and do not change the dynamics.
+
+Connected to:
+    uses     g1.py (joint order), mjlab's G1
+    used by  every module that needs the model: ik.py, engine.py, defaults.py, editor.py,
+             export.py, viz.py, app.py, rl/symmetry.py (mirror permutation)
 """
 
 from __future__ import annotations

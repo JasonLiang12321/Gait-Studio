@@ -1,8 +1,8 @@
-"""Left/right mirror symmetry for training (rsl_rl's symmetry data augmentation).
+"""Left / right mirror symmetry for training (rsl_rl's symmetry data augmentation).
 
 Every PPO mini-batch also gets its mirror image: observations and actions reflected across
 the robot's sagittal plane, with the same advantages. A habit only one side has (veering one
-way, one wrist bent) then cannot survive: the policy is trained on both. The reference is
+way, one wrist bent) cannot survive, because the policy is trained on both. The reference is
 itself symmetric (the right foot is the left foot half a cycle later, mirrored), so the
 mirrored sample is just as valid.
 
@@ -20,9 +20,9 @@ Mirroring, per observation term (pelvis frame: x forward, y left, z up):
 A term with history is that many copies of its layout, each mirrored alike. An observation
 term not listed here is an error: adding an observation means deciding how it mirrors.
 
-`GaitRunner` is mjlab's runner with this switched on (mjlab's PPO config has no field for
-it); the task registers it, so `gait-train` uses it. Playing / evaluating a policy needs
-nothing: the networks are unchanged.
+Connected to:
+    uses     ../robot.py (mirror_perm / mirror_sign)
+    used by  task.py and roa.py (GaitRunner for PPO)
 """
 
 from __future__ import annotations

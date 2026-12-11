@@ -1,12 +1,14 @@
 """The "Go to distance" folder, shared by gait-robot's viewer and gait-robot-sim's.
 
-The odometry to steer by, a distance (m; negative: backwards), a top speed, Execute and Stop;
-below them what the go-to layer reports (odometry.GoTo.status): its state, how far it has
-come and still has to go, how far it is off the line, and the selected odometry's pose (for
-a topic: whether it is alive, its rate and frames). `send(distance=, speed=)` /
-`send(stop=True)` / `send(source=name)` reach the GoTo. The Odometry dropdown follows what
-gait-robot reports (its sources, the one in use: also switched from the other viewer).
-`truth`, if given (the simulator), is shown as well: the distance really walked.
+Controls: the odometry to steer by, a distance (m; negative walks backwards), a top speed,
+Execute and Stop. Below them, what the go-to layer reports (odometry.GoTo.status): its state,
+how far it has come and still has to go, how far it is off the line, and the selected
+odometry's pose (for a topic: whether it is alive, its rate and frames). In the simulator it
+also shows the distance really walked (ground truth).
+
+Connected to:
+    uses     odometry.GoTo's status() (what it shows) and request() (what it sends)
+    used by  viewer.py (sends straight to the GoTo), sim.py (sends over link.py's policy_ctl)
 """
 
 from __future__ import annotations

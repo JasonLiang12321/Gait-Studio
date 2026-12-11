@@ -1,30 +1,34 @@
-"""`gait-robot-sim`: the MuJoCo stand-in for the robot, as its own program (as ~/sim2real's
-base_sim.py). The policy program (gait-robot --robot sim) connects to it over ZMQ (link.py).
+"""gait-robot-sim: the MuJoCo stand-in for the robot, as its own program. gait-robot
+--robot sim connects to it over ZMQ (link.py), exactly as it would drive the real robot.
 
     uv run gait-robot-sim deploy/<export> [--no-viewer] [--port 8090] [--noslip N]
 
 The model is the training simulator's own (gait-export's robot.mjb: one robot, the floor,
-nominal physics). What differs from training is what a deployment changes:
-
+nominal physics). What differs from training is what deployment changes:
 - the motors are torque motors and the PD runs here at PD_HZ (500 Hz, the G1's low-level
-  rate) on the latest low_cmd (kp = 0, kd = 0 until a command arrives: the robot is limp);
-- the policy is another process, in real time, behind the low_state / low_cmd link;
+  rate) on the latest low_cmd (kp = kd = 0 until a command arrives: the robot is limp);
+- the policy is another process, running in real time, behind the low_state / low_cmd link;
 - the robot starts hanging from an elastic band (a gantry: a spring-damper toward a point
-  above the robot), joints at 0. In the viewer: Elastic Band > Enabled / Length, and Reset
-  (hang the robot again, at the start).
+  above it), joints at 0.
 
-The viewer (mjviser, Python >= 3.11: run this from the training environment) is optional.
-Its "Keyboard teleop in the browser" sends this window's keys to gait-robot (as gait-robot's
-own viewer does; browser_keys.py). "Policy (gait-robot)" shows gait-robot's speed bar and
-draws the reference gait at the policy's gait clock as a ghost over the robot (sim_overlay.py;
-the export's reference is found automatically, or --reference), and switches gait-robot to
-another export under the same deploy folder (Switch: link.py's policy_ctl). "Go to
-distance" sends its Execute / Stop the same way (odometry.GoTo), shown with the distance
-really walked (the simulator's ground truth) beside the odometry's.
---record saves the ground truth (pelvis pose, feet) at 50 Hz when the program stops.
---publish-odom /g1/odom publishes the ground-truth pelvis pose as a ROS 2 nav_msgs/Odometry
-topic on DDS at 50 Hz (ros_odom.py; needs cyclonedds): a stand-in for the robot stack's
-estimate, to try gait-robot's "/g1/odom" odometry in the simulator.
+The viewer (optional; mjviser needs Python >= 3.11, so run this from the training
+environment):
+- Elastic Band > Enabled / Length, and Reset (hang the robot again, at the start).
+- Keyboard teleop in the browser: sends this window's keys to gait-robot (browser_keys.py).
+- Policy (gait-robot): gait-robot's speed bar, the reference gait drawn as a ghost at the
+  policy's gait clock (sim_overlay.py; the reference is found automatically, or
+  --reference), and Switch to another export.
+- Go to distance: Execute / Stop sent to gait-robot (odometry.GoTo), shown with the distance
+  really walked (ground truth) beside the odometry's.
+
+Options: --record saves the ground truth (pelvis pose, feet) at 50 Hz when the program
+stops. --publish-odom /g1/odom publishes the ground-truth pelvis pose as a ROS 2
+nav_msgs/Odometry topic at 50 Hz (ros_odom.py; needs cyclonedds), a stand-in for the robot
+stack's estimate.
+
+Connected to:
+    uses     link.py (SimLink), sim_overlay.py, goto_panel.py, browser_keys.py, ros_odom.py
+    used by  the gait-robot-sim command, sim2sim.py
 """
 
 from __future__ import annotations

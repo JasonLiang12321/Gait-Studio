@@ -1,4 +1,4 @@
-"""The deploy loop for an exported policy (gait-export's policy.onnx + policy.yaml).
+"""The control loop for an exported policy (gait-export's policy.onnx + policy.yaml).
 
 Every control step (50 Hz):
 
@@ -8,12 +8,16 @@ Every control step (50 Hz):
     target  <- default pose + action * action scale, clipped to the joint range
     backend.send(target, kp, kd)              the motors' PD does the rest
 
-Modes (Controller): "damp" (no stiffness, damping only: the robot sags; the start and the
-safe stop), "init" (to the default pose over INIT_STEPS, as ~/sim2real's tracking.py "i":
-each step from the pose measured then, q + (default - q) * progress) and
-"policy" (entering it resets the observation history, as at an episode start in training,
-then ramps for RAMP_STEPS from the command being held to the policy's -- targets and gains
--- with the speed command held at 0, as ~/sim2real's tracking.py "m"; then it walks).
+Modes (Controller):
+    damp     no stiffness, damping only -- the robot sags. The start, and the safe stop.
+    init     to the default pose over INIT_STEPS, each step from the pose measured then:
+             q + (default - q) * progress
+    policy   entering it resets the observation history (as at an episode start in
+             training), then ramps over RAMP_STEPS from the command being held to the
+             policy's -- targets and gains -- with the speed held at 0; then it walks
+Safety: the guard drops to damp when joints move too fast for several steps (a shaking or
+falling robot), "policy" will not start on a tilted (fallen) robot, and a watchdog damps on
+lost state. A running go-to (odometry.GoTo) supplies the speed / turn command.
 
 Observation terms (policy.yaml "type"), each the training env's term of the same name:
 
@@ -25,9 +29,14 @@ Observation terms (policy.yaml "type"), each the training env's term of the same
     twist_command          command            (forward speed, 0, yaw rate), from Input
     gait_phase             gait_phase         (sin, cos) of the gait phase clock
 
-History indices: 0 = now; the yaml lists them oldest first, as mjlab stacks them. Joint
-arrays are in the policy's joint order (policy.yaml "joint_names"), which for the G1 is
-also its motor order.
+History index 0 is now; the yaml lists them oldest first, as mjlab stacks them. Joint arrays
+are in the policy's joint order (policy.yaml "joint_names"), which on the G1 is also its
+motor order.
+
+Connected to:
+    uses     policy.onnx + policy.yaml from gait_studio/rl/export.py
+    used by  robot.py (runs it), g1.py + link.py (backends), odometry.py (GoTo in the loop),
+             switch.py, viewer.py, check.py, sim2sim.py, gait_studio/rl/export.py + sim2sim.py
 """
 
 from __future__ import annotations

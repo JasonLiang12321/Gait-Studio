@@ -1,30 +1,31 @@
-"""The real Unitree G1 as a runtime backend: MimicLite's inline path in ~/sim2real
-(rl_policy/robot_io/g1.py, `--robot-io inline --robot g1`), the one its policies run on.
+"""The real Unitree G1 as a runtime backend, through unitree_interface (the C++ G1 binding) --
+the same inline path as ~/sim2real's rl_policy/robot_io/g1.py.
 
-- startup: g1_debug_mode in its own short-lived process (unitree_sdk2py MotionSwitcherClient
-  releases Unitree's motion controller), then -- only then -- unitree_interface, the C++ G1
-  binding: create_robot(interface, G1, HG), control mode PR (ankles as pitch / roll), one
-  read to prime it. unitree_sdk2py's and unitree_interface's DDS participants cannot both
-  initialise in one process (~/sim2real's G1 setup runbook), hence the subprocess.
-- state: read_low_state() gives the newest state (motor.q / dq in G1_JOINTS order, the
-  policy's; imu.quat w x y z; imu.omega), read once per control step. Not unitree_sdk2py's
+- Startup: g1_debug_mode runs first in its own short-lived process (it releases Unitree's
+  motion controller), then unitree_interface: create_robot(interface, G1, HG), ankles in
+  pitch / roll mode, one read to prime it. unitree_sdk2py's and unitree_interface's DDS
+  participants cannot both initialise in one process, hence the subprocess.
+- State: read_low_state() gives the newest state (motor q / dq in G1_JOINTS order, the
+  policy's; IMU quaternion w x y z; gyro), read once per control step. Not unitree_sdk2py's
   per-message Python callbacks: on the Jetson those fall behind the robot's ~500 messages a
-  second and the state ends up hundreds of ms old (~/sim2real's record_data.py) -- a policy
-  acting on it shakes violently.
-- commands: create_zero_command() with q_target, kp, kd (dq_target 0, tau_ff 0), then
-  write_low_command(); one per control step, the motor drivers run the PD.
-- remote (--remote only): unitree_sdk2py's rt/wirelesscontroller, read newest-only by a
-  polling thread (as ~/sim2real's UnitreeJoystickController), created after unitree_interface.
-- close(): zero (kp = kd = 0, limp) for CLOSE_SECONDS, so it surely reaches the robot. The
-  binding has no close(): its object is kept alive (_KEEP) until the process ends, as
-  ~/sim2real does. Dropping it runs its C++ destructor mid-process, which aborts in CycloneDDS
-  (EntityDelegate::prevent_callbacks: Assertion `false') and left the motors damped.
+  second, the state ends up hundreds of ms old, and a policy acting on it shakes violently.
+- Commands: one per control step -- q target, kp, kd (dq target 0, no feed-forward torque)
+  via write_low_command(); the motor drivers run the PD.
+- Remote (--remote only): unitree_sdk2py's rt/wirelesscontroller, newest sample kept by a
+  polling thread, created after unitree_interface.
+- close(): zero gains (limp) for CLOSE_SECONDS so it surely reaches the robot. The binding
+  has no close(), so its object is kept alive (_KEEP) until the process ends: dropping it
+  runs its C++ destructor mid-process, which aborts in CycloneDDS and left the motors damped.
 
-unitree_interface: the prebuilt aarch64 / Python 3.10 wheel in robot/third_party/wheels (the
-g1 extra installs it; not PyPI's unrelated package of the same name). It needs CycloneDDS
-0.10.2's libddsc.so.0 / libddscxx.so.0, which it does not bundle: DDS_LIBS has them (from
-Unitree's unitree_sdk2, thirdparty/lib/aarch64), loaded here before the binding, so nothing
-has to be on LD_LIBRARY_PATH.
+unitree_interface is the prebuilt aarch64 / Python 3.10 wheel in robot/third_party/wheels
+(the g1 extra installs it; not PyPI's unrelated package of the same name). It needs
+CycloneDDS 0.10.2's libddsc.so.0 / libddscxx.so.0, which it does not bundle; DDS_LIBS lists
+them (from Unitree's unitree_sdk2) and load_dds_libs loads them first, so nothing has to be
+on LD_LIBRARY_PATH.
+
+Connected to:
+    uses     runtime.py (the Backend interface), g1_debug_mode.py (started as a subprocess)
+    used by  robot.py (--robot g1)
 """
 
 from __future__ import annotations

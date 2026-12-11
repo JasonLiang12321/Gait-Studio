@@ -1,10 +1,18 @@
-"""Procedural default gait: a working 3-anchor G1 walk the user edits instead of a blank pose.
+"""The built-in default gait: a working G1 walk to start editing from, instead of a blank pose.
 
-Feet are planned in the world frame following contract A6 exactly (heel pivot -> flat ->
-toe pivot, no slip), then each keyframe's legs are solved with `LimbIK`. Upper body and
-pelvis follow simple symmetric formulas, so `mirror(pose(phi)) == pose(phi + 0.5)` holds.
+The feet are planned on the floor first -- heel strike, foot flat, toe push-off, no slip --
+then each key pose's legs are solved to reach them (ik.LimbIK). The pelvis and upper body
+follow simple symmetric formulas, so the right step is exactly the left step half a cycle
+later, mirrored.
 
-Run `uv run python -m gait_studio.defaults` to regenerate `gaits/default.yaml`.
+Connected to:
+    uses     ik.py (solves the legs), robot.py (the G1 model), engine.py + gait.py (the motion
+             format and timing it fills in)
+    used by  app.py, editor.py (the gait to start from); writes gaits/default.yaml
+
+
+Entry point:
+    uv run python -m gait_studio.defaults        rewrites gaits/default.yaml
 """
 
 from __future__ import annotations

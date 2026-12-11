@@ -1,17 +1,22 @@
-"""Keyboard teleop from the viewer's browser tab: the keys go from the laptop's browser to
-the robot, not through a terminal (which repeats only the newest key held, so w + a could
+"""Keyboard teleop from the viewer's browser tab: keys go from the laptop's browser to the
+robot rather than through a terminal (which repeats only the newest key held, so w + a could
 not both be held there).
 
-- browser: a script, run in the viewer page (viser's RunJavascriptMessage), listens for
-  keys and sends them to KeyServer over HTTP (the viewer's port + 1, same host as the page:
-  on the robot, open http://<jetson>:8091 and 8092 must be reachable too). The held keys go
-  out on every change and every HEARTBEAT s; one-shot presses (q / e / space, i / m / o) at
-  once. While teleop is on it takes the keys before viser's own WASD / QE camera keys.
-- on / off: add_teleop's checkbox, in gait-robot's viewer and in gait-robot-sim's window
-  (both send to gait-robot's KeyServer); each switches its own pages. Off, a page sends
-  nothing and lets the keys through to the camera.
-- robot: KeyServer keeps each tab's held keys; a tab not heard from for KEY_TIMEOUT s
-  holds nothing (closed tab, lost Wi-Fi, switched off: the robot stops).
+How it works:
+- Browser: a script injected into the viewer page listens for keys and sends them to
+  KeyServer over HTTP, on the viewer's port + 1 (on the robot: open http://<jetson>:8091,
+  and 8092 must be reachable too). Held keys go out on every change and every HEARTBEAT s;
+  one-shot presses (q / e / space, i / m / o) at once. While teleop is on it takes the keys
+  before viser's own WASD / QE camera keys.
+- On / off: add_teleop's checkbox, in gait-robot's viewer and in gait-robot-sim's window
+  (both send to gait-robot's KeyServer). Off, a page sends nothing and the keys move the
+  camera again.
+- Robot: KeyServer keeps each tab's held keys; a tab not heard from for KEY_TIMEOUT s holds
+  nothing (closed tab, lost Wi-Fi, laptop asleep: the robot stops).
+
+Connected to:
+    used by  viewer.py (KeyServer and the checkbox), sim.py (the checkbox, sending to
+             gait-robot's KeyServer)
 """
 
 from __future__ import annotations

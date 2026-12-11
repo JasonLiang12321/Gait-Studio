@@ -1,18 +1,22 @@
-"""The simulator <-> policy link over ZMQ (as ~/sim2real's sim: low_state / low_cmd topics).
+"""The ZMQ link between the simulator (gait-robot-sim) and the policy loop (gait-robot).
 
-    low_state  sim -> policy, every physics step: [tick, joint q (J), joint dq (J),
-               pelvis quaternion w x y z (4), gyro (3)]
-    low_cmd    policy -> sim, every control step: [q target (J), kp (J), kd (J)]
-    sim_ctl    anyone -> sim: JSON {"band": bool, "length": m, "reset": bool} (the gantry and
-               reset buttons, for scripted runs)
+    low_state      sim -> policy, every physics step: [tick, joint q (J), joint dq (J),
+                   pelvis quaternion w x y z (4), gyro (3)]
+    low_cmd        policy -> sim, every control step: [q target (J), kp (J), kd (J)]
+    sim_ctl        anyone -> sim: JSON {"band": bool, "length": m, "reset": bool} (the
+                   gantry and reset, for scripted runs)
     policy_status  policy -> sim, every control step: JSON of what the sim's viewer shows
-               beside the robot (the command, set / top speeds, the gait clock), display only
-    policy_ctl sim -> policy: JSON {"switch": "<deploy folder name>"} (the sim viewer's
-               Policy > Switch; gait-robot's switch.py does it)
+                   beside the robot (the command, speeds, gait clock, go-to), display only
+    policy_ctl     sim -> policy: JSON requests from the sim's viewer ({"switch": <export>},
+                   {"goto": {...}})
 
-The simulator binds all five; the policy side connects. GAIT_LINK_PORT=<base> moves the
-ports to base .. base+4 (a second sim + controller pair beside a running one). float64
-arrays, newest only (CONFLATE): a late reader gets the latest state, never a backlog.
+The simulator binds all five ports; the policy side connects. GAIT_LINK_PORT=<base> moves
+them to base .. base+4 (a second sim + policy pair beside a running one). Arrays are float64
+and newest-only (CONFLATE): a late reader gets the latest state, never a backlog.
+
+Connected to:
+    uses     runtime.py (Backend, RobotState)
+    used by  sim.py (SimLink), robot.py --robot sim and sim2sim.py (SimBackend)
 """
 
 from __future__ import annotations

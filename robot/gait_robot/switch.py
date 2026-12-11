@@ -1,18 +1,23 @@
-"""Switching the running policy to another export (gait-robot's viewer: Policy > Switch).
+"""Switching the running policy to another export while gait-robot runs (the viewers' Policy >
+Switch).
 
 A request loads the new export in its own thread (the loop keeps stepping). From the request
 until the switch is done every command is 0: keys, buttons and the remote's sticks are
-replaced by Input() (as the entry ramp does). Then:
+replaced by Input(). Then:
 
   damp / init   the new policy takes over at once (its preview starts over)
   policy        the old policy is first brought to a stand -- commands 0 until its gait clock
-                has stopped (v_ref 0) and STAND_S more -- then the new one takes over through
-                the usual entry ramp (RAMP_STEPS from the last command sent, commands 0), as
-                pressing "policy" while standing. Fallen (refuse_policy): damp instead.
+                has stopped and STAND_S more -- then the new one takes over through the usual
+                entry ramp, as if "policy" were pressed while standing. A fallen robot
+                (refuse_policy) is damped instead.
 
 After the switch the set speed is the new policy's own (0): nothing moves until it is raised.
 Only an export for the same robot switches in: the same joints in the same order and the same
-control rate (the loop's).
+control rate.
+
+Connected to:
+    uses     runtime.py (DeployPolicy, Controller)
+    used by  robot.py (wraps the events), viewer.py + sim_overlay.py (Policy folder)
 """
 
 from __future__ import annotations

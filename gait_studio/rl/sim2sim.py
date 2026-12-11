@@ -1,11 +1,18 @@
-"""`gait-sim2sim`: an export's sim-to-sim drive (robot/gait_robot, gait-robot-sim) next to the
-same drive in the training simulator, for reference.
+"""gait-sim2sim: an export's scripted drive on the deploy stack, next to the same drive in the
+training simulator for comparison.
 
     uv run gait-sim2sim deploy/<export> [--noslip N] [--viewer PORT]
 
-The training run: mjlab with nominal physics (no randomisation, no pushes), 8 robots that
-start standing in policy mode at the deploy drive's policy time and get the same keyboard
-commands (gait_robot.sim2sim.TIMELINE); metrics as gait_robot.sim2sim.segment_metrics.
+The deploy side is gait-robot-sim2sim (robot/gait_robot/sim2sim.py). The training side is
+mjlab with nominal physics (no randomisation, no pushes): 8 robots that start standing in
+policy mode at the same moment of the drive and get the same keyboard commands
+(gait_robot.sim2sim.TIMELINE). Both are scored with gait_robot.sim2sim.segment_metrics and
+printed side by side.
+
+Connected to:
+    uses     task.py (the training env), robot/gait_robot/sim2sim.py (deploy drive, TIMELINE,
+             metrics), robot/gait_robot/runtime.py
+    used by  the gait-sim2sim command
 """
 
 from __future__ import annotations

@@ -1,10 +1,9 @@
-"""`gait-robot`: run an exported policy on a G1 -- the simulated one or the real one (as
-~/sim2real's tracking.py / base_policy.py with --robot-io zmq / inline).
+"""gait-robot: run an exported policy on a G1 -- the simulated one or the real one.
 
     uv run gait-robot deploy/<export> --robot sim                 (gait-robot-sim running)
     uv run --extra g1 gait-robot deploy/<export> --robot g1 [--interface enP8p1s0] [--remote]
 
-The motors start damping (no stiffness); the robot hangs on the gantry.
+The motors start damped (no stiffness) with the robot hanging on the gantry. Controls:
 
     keyboard (this terminal)                     Unitree remote (--remote, real G1)
     i        init: to the default pose (2 s)        A
@@ -19,26 +18,26 @@ The motors start damping (no stiffness); the robot hangs on the gantry.
 
 A terminal repeats only the newest key held: w stays held while a / d repeat after it, but
 let go of a / d with w still down and the robot stops (press w again). The viewer's
-"Keyboard teleop in the browser" takes the same keys from the browser, without that limit
-(browser_keys.py).
+"Keyboard teleop in the browser" takes the same keys without that limit (browser_keys.py).
 
-The viewers' "Go to distance" folder walks a set distance straight ahead, closed loop on leg
-odometry (odometry.py); any key, button or stick takes over. Its Odometry dropdown switches,
-at runtime, to the robot stack's own estimate: --odom-topic (default /g1/odom), a ROS 2
-nav_msgs/Odometry topic read straight off DDS (ros_odom.py: no ROS install, nothing to
-source; needs cyclonedds, the g1 extra), on --odom-domain-id (ROS_DOMAIN_ID).
+Lower the robot onto its feet before "policy" (in the simulator: gait-robot-sim's viewer,
+Elastic Band > Length, then untick Enabled once it stands).
 
-The viewer's Policy folder (and gait-robot-sim's) switches to another export under the same deploy folder (switch.py:
-commands 0, the robot brought to a stand, the new policy ramped in).
+The viewer (http://localhost:8091; --no-viewer to skip; viewer.py) shows the robot as the
+policy measures it, checks on its inputs and outputs, and the same controls, plus:
+- Policy: switch to another export under the same deploy folder (switch.py).
+- Go to distance: walk a set distance straight ahead, closed loop (odometry.py). Its Odometry
+  dropdown switches between leg odometry and the robot stack's own estimate, --odom-topic
+  (default /g1/odom; "none" to skip), a ROS 2 nav_msgs/Odometry topic read straight off DDS
+  on --odom-domain-id (ROS_DOMAIN_ID) -- no ROS install needed (ros_odom.py).
 
-The viewer (http://localhost:8091, --no-viewer to skip; viewer.py) draws the robot from
-what the policy receives (encoders, IMU), a blue ghost of the pose the policy commands --
-previewed while hanging in damp / init, nothing sent -- and green / orange / red checks of
-its inputs and outputs. It has the same controls. Speed and turn changes print here as they
-happen, the full status every 5 s.
+Speed and turn changes print here as they happen, the full status every 5 s. --record saves
+every step.
 
-Lower the robot onto its feet before "policy" (sim: gait-robot-sim's viewer, Elastic Band >
-Length, then untick Enabled once it stands). --record saves every step.
+Connected to:
+    uses     runtime.py (Controller, run), g1.py or link.py (backend), viewer.py, switch.py,
+             odometry.py + ros_odom.py (go to distance)
+    used by  the gait-robot command
 """
 
 from __future__ import annotations

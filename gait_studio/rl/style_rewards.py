@@ -1,28 +1,32 @@
 """Style rewards: how closely each robot matches its reference target (the "gait" command).
 
 Each term is a kernel in [0, 1] -- gaussian exp(-e² / std²) or l1 exp(-|e| / std), the l1
-one steepest at zero error -- on things that don't depend on where the robot is or which
+one steepest at zero error -- on quantities that do not depend on where the robot is or which
 way it faces:
 
-  joint_pos, joint_vel      joint angles / speeds vs the reference, by group (legs, the
+  joint_pos, joint_vel      joint angles / speeds against the reference, by group (legs, the
                             step's shape, the balancing joints, waist, arms, upper body;
                             mean or worst joint)
   body_pos                  key-body positions relative to the pelvis, in the robot's
                             direction of travel
   pelvis_height / _tilt     pelvis height and tilt; pelvis_sway: its sideways velocity
   foot_contact              feet whose ground contact matches the reference
-  step_timing               each touchdown / liftoff by how close it lands to the export's
+  step_timing               each touchdown / liftoff, by how close it is to the export's
                             moment for it (once per foot per cycle)
-  step_symmetry             even left/right steps (each touchdown half a cycle after the
+  step_symmetry             even left / right steps (each touchdown half a cycle after the
                             other foot's)
-  foot_spacing              where each foot lands relative to the other, vs the export
+  foot_spacing              where each foot lands relative to the other, against the export
 
-Turning: walking while turning keeps the full style, except the hip-yaw joints (which must
-rotate to steer) are left out of the joint reward in proportion to the turn rate. Turning
-in place (the command's `turn_in_place` weight t) relaxes the legs (joints, leg bodies,
+Turning: walking while turning keeps the full style, except that the hip-yaw joints (which
+must rotate to steer) are left out of the joint reward in proportion to the turn rate.
+Turning in place (the command's turn_in_place weight t) relaxes the legs (joints, leg bodies,
 contacts) by (1 - t) -- they only need to step evenly (step_timing stays on) -- while the
 upper body keeps its style; with no style at all there, nothing objects to jerky motion and
 PPO's shared action noise does not settle.
+
+Connected to:
+    uses     gait_command.py (the reference target)
+    used by  task.py (STYLE_REWARDS), trust_rewards.py, evaluate.py
 """
 
 from __future__ import annotations

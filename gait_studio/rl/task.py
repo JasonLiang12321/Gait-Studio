@@ -1,28 +1,33 @@
-"""The style locomotion task: mjlab's G1 flat velocity task, driven by a Gait Studio export.
+"""The style locomotion task: mjlab's G1 flat-ground velocity task, driven by a Gait Studio export.
 
-`env_cfg(reference)` builds the environment from the export (`.npz`):
-- commands: forward speed in [-back_speed(v0), v0] (negative: backwards, step 19,
+env_cfg(reference) builds the environment from the export (.npz):
+- commands: forward speed in [-back_speed(v0), v0] (negative walks backwards;
   GAIT_BACKWARDS=0: forward only) and yaw rate in [-TURN_RATE, TURN_RATE] ("twist",
-  velocity_command.py), with shares of standing-still, straight-walking and turn-in-place
-  commands; and the "gait" reference (gait_command.py), whose phase the policy observes.
-- rewards: mjlab's gait-shaping terms (default pose, air time, foot clearance / swing
-  height) and its speed curriculum are removed; the style rewards (STYLE_REWARDS,
+  velocity_command.py), with set shares of standing, straight walking and turning in place;
+  and the "gait" reference (gait_command.py), whose phase the policy observes.
+- rewards: mjlab's gait-shaping terms (default pose, air time, foot clearance / swing height)
+  and its speed curriculum are removed. Added: the style rewards (STYLE_REWARDS,
   style_rewards.py), the trust rewards (TRUST_REWARDS, trust_rewards.py), turn tracking
-  against the reference's own hip twist, and the short-step penalty (rhythm.py) are added.
-  Step 17 (REF_RELATIVE): upright, speed tracking, angular momentum, action rate, torso
-  angular velocity and no-veer count only what differs from the reference's own motion
-  (GAIT_REF_RELATIVE=0: as before).
+  against the reference's own hip twist, and the short-step penalty (rhythm.py). Upright,
+  speed tracking, angular momentum, action rate, torso angular velocity and no-veer count
+  only what differs from the reference's own motion (REF_RELATIVE; GAIT_REF_RELATIVE=0 turns
+  that off).
 - sim-to-real: the sim2real.py changes (observations, command delay, randomised physics),
-  or, when GAIT_ROA_STAGE is set, that teacher-student stage's (roa.py).
-  GAIT_SIM2REAL=0 leaves them out; GAIT_SIM2REAL_SKIP=obs,delay,physics skips parts.
+  or, when GAIT_ROA_STAGE is set, the teacher / student setup of roa.py. GAIT_SIM2REAL=0
+  leaves them out; GAIT_SIM2REAL_SKIP=obs,delay,physics skips parts.
 - metrics: step-rhythm rates per command group (rhythm.py), logged only.
 
-`rl_cfg(reference)` is mjlab's G1 PPO config with this task's mini-batch count and wandb
-project / tags (the export's name and fingerprint). `register(reference)` registers both
-with mjlab under TASK_ID, with the runner for the current stage (mirror symmetry for PPO).
+rl_cfg(reference) is mjlab's G1 PPO config with this task's mini-batch count and wandb
+project / tags (the export's name and fingerprint). register(reference) registers both with
+mjlab under TASK_ID, with the runner that GAIT_ROA_STAGE asks for (mirror symmetry for PPO).
 
 Device and environment count are not fixed here: training runs on whatever mjlab picks
-(`--gpu-ids`, CPU when no GPU is visible) with `--env.scene.num-envs` environments.
+(--gpu-ids, CPU when no GPU is visible) with --env.scene.num-envs environments.
+
+Connected to:
+    uses     velocity_command.py, gait_command.py, style_rewards.py, trust_rewards.py,
+             rhythm.py, sim2real.py, roa.py, symmetry.py
+    used by  cli.py, evaluate.py, teleop.py, export.py, sim2sim.py
 """
 
 from __future__ import annotations

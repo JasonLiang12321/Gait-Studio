@@ -1,20 +1,22 @@
-"""Sim-to-real changes to the training env: what the policy sees, command delay, and
-randomised physics. Rewards are untouched.
+"""Sim-to-real changes to the training env: what the policy sees, command delay and randomised
+physics. Rewards are unchanged.
 
 1. Observations: the actor sees only what the robot measures -- no base linear velocity (a G1
-   has no sensor for it), and instead a history (HISTORY steps) of the gyro, gravity, joints
-   and its own actions, from which it can infer its velocity and things it cannot measure
-   (a slippery floor, a weak motor). The critic keeps the true values (it is not deployed).
+   has no sensor for it), but a history (HISTORY steps) of gyro, gravity, joints and its own
+   actions, from which it can infer its velocity and what it cannot measure (a slippery
+   floor, a weak motor). The critic keeps the true values (it is not deployed).
 2. Command delay: each joint target reaches the motor 1-3 physics steps (5-15 ms) late,
    redrawn about once an episode.
-3. Physics, drawn per robot at startup: PD stiffness / damping (legs and waist +-20 %, arms
-   +-10 %), rotor inertia +-25 %, joint friction 0.05-0.25 N m, foot friction 0.3-1.6 and
-   the feet's contact softness (solref time constant 0.015-0.03 s, damping ratio 0.5-2;
-   MuJoCo averages the foot's and the floor's solref, so a contact gets about half that
-   spread around the floor's (0.02, 1)).
+3. Physics, drawn per robot at startup: PD stiffness / damping (legs and waist ±20 %, arms
+   ±10 %), rotor inertia ±25 %, joint friction 0.05-0.25 N m, foot friction 0.3-1.6 and the
+   feet's contact softness (solref time constant 0.015-0.03 s, damping ratio 0.5-2; MuJoCo
+   averages the foot's and the floor's solref, so a contact gets about half that spread
+   around the floor's (0.02, 1)).
 
-`apply` adds all three to an env config; `skip` leaves any of "obs", "delay", "physics" out.
 Target smoothing is left out: at 200 Hz it would lag less than 2 ms.
+
+Connected to:
+    used by  task.py (default training), roa.py (teacher / student envs)
 """
 
 from __future__ import annotations

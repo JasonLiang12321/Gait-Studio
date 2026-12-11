@@ -1,7 +1,12 @@
-"""Per-limb damped-least-squares IK on MuJoCo Jacobians (contract A10).
+"""Inverse kinematics for one limb: damped least squares on MuJoCo's Jacobians.
 
-The pelvis is fixed; only the limb's joints move. The engine's stance lock (Goal 2) and
-the editor's drag handles (Goal 3) both use this solver.
+The pelvis stays fixed; only the limb's own joints move to put a foot (position and
+orientation) or a hand where it is asked. Used for the default gait's legs, the editor's drag
+handles and the engine's optional foot planting.
+
+Connected to:
+    uses     robot.py (the model), g1.py
+    used by  defaults.py (legs), editor.py (drags), engine.py (foot planting), export.py, app.py
 """
 
 from __future__ import annotations

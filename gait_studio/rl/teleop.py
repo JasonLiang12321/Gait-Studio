@@ -1,9 +1,8 @@
-"""Keyboard teleop for the browser viewer, and `gait-teleop`.
+"""gait-teleop: drive a trained policy from the keyboard in mjlab's browser viewer.
 
     uv run gait-teleop --reference exports/my_walk.npz [--checkpoint PATH] [--port 8080]
 
-Opens the trained policy (default: the newest checkpoint for that export) with one robot in
-mjlab's browser viewer, driven from the keyboard:
+Opens the policy (default: the newest checkpoint for that export) with one robot:
 
     E / ↑     set speed + 0.05 m/s       Q / ↓   set speed - 0.05 m/s (a magnitude, >= 0)
     W         walk forward at the set speed while held
@@ -12,15 +11,18 @@ mjlab's browser viewer, driven from the keyboard:
     ← / A     turn left while held       → / D   turn right while held
     Space     set speed 0, no turn
 
-(as gait-robot's keys, robot/gait_robot/runtime.py TwistCommand)
+These are the same keys as gait-robot's (robot/gait_robot/runtime.py TwistCommand). The
+robot eases into a new speed (the reference follows at 0.5 m/s², see gait_command.py). Keys
+work while the page has focus and no text box is being typed in. Walking backwards needs a
+policy trained with it; --forward-only drives one that was not.
 
-The robot eases into a new speed (the reference follows at 0.5 m/s², see gait_command).
-Keys work while the page has focus and no text box is being typed in. Backwards walking
-(step 19) needs a policy trained with it; --forward-only drives an older one.
+How keys arrive: the page sends key presses to the server through a hidden text box, batched
+every 50 ms ("gs-key <n> <key>:<down|up> ..."), and KeyboardDriver turns them into the
+Twist panel's speed / turn sliders.
 
-The page sends key presses to the server through a hidden text box, batched every 50 ms
-("gs-key <n> <key>:<down|up> ..."); `KeyboardDriver` turns them into the Twist panel's
-speed / turn sliders.
+Connected to:
+    uses     task.py (the env), evaluate.py (newest checkpoint)
+    used by  the gait-teleop command; velocity_command.py (its sliders take the keys)
 """
 
 from __future__ import annotations

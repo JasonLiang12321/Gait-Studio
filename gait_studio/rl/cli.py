@@ -1,15 +1,22 @@
-"""Command-line entry points for training and playing the style task.
+"""Command-line entry points for training and playing a style policy.
 
     uv run gait-train --reference exports/my_walk.npz [mjlab train options]
     uv run gait-play  --reference exports/my_walk.npz [mjlab play options]
-    uv run gait-roa   --reference exports/my_walk.npz [stage options] [mjlab train options]
+    uv run gait-roa   --reference exports/my_walk.npz [--teacher-iters N ...] [mjlab options]
 
-`gait-train` and `gait-play` register the task for the given export and hand everything
-else to mjlab's train / play scripts unchanged (e.g. --agent.max-iterations 3000,
---env.scene.num-envs 2048, --gpu-ids 0, --viewer viser, --checkpoint-file ...).
-`gait-roa` runs the teacher -> distill -> finetune stages (roa.py) as consecutive gait-train
-runs, passing each stage's last checkpoint to the next. Logs go to
-logs/rsl_rl/gait_style_<export name>/.
+gait-train and gait-play register the task for the export (task.register) and pass every
+other option to mjlab's own train / play scripts unchanged (e.g. --agent.max-iterations
+3000, --env.scene.num-envs 2048, --gpu-ids 0, --viewer viser, --checkpoint-file ...).
+
+gait-roa trains a policy for the real robot as three gait-train runs in a row -- teacher,
+distill, fine-tune (roa.py) -- each starting from the last checkpoint of the one before.
+--teacher / --student start from an existing teacher or student and skip those runs.
+
+Logs and checkpoints go to logs/rsl_rl/gait_style_<export name>/.
+
+Connected to:
+    uses     task.py (registers the task), roa.py via GAIT_ROA_* variables, mjlab's train / play
+    used by  the gait-train, gait-play and gait-roa commands
 """
 
 from __future__ import annotations

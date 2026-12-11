@@ -1,15 +1,22 @@
-"""Motion engine: keyframes -> dense, looping trajectory (contracts A8, A9).
+"""Motion engine: turns a motion's poses into a smooth, looping trajectory to play or export.
 
-    Stage A  motion -> Signals        periodic, local (Akima) interpolation over keyframes +
-                                      mirror
-    Stage B' motion, v -> Signals     another speed from the one motion (`motion_at_speed`)
-    Stage C  Signals -> Trajectory    the poses as authored (soft-limit clamp only), with the
-                                      pelvis carried forward at the speed: x = v * t + dx
+    poses -> curves          periodic Akima interpolation over the left step's poses, plus
+                             their mirror image for the right step (anchor_signals)
+    curves at a speed        the same motion walked slower, down to standing still: shorter,
+                             slower steps, the style fading out near 0 (motion_at_speed)
+    curves -> trajectory     the poses as authored, only clamped to the joint soft limits,
+                             with the pelvis carried forward at the walking speed:
+                             x = v * t + dx (play_poses)
 
-What you author is what plays. Nothing pins the feet or bends the legs: if the poses' planted
-feet don't move back with the ground, they slide, and the diagnostics say by how much and
-what speed the poses actually step at. (`plant_feet=True` keeps the original Goal 2 solver,
-which locks each stance foot and IK-corrects the legs; the viewer doesn't use it.)
+What is authored is what plays: nothing pins the feet or bends the legs. If the planted feet
+do not move back with the floor they slide, and Diagnostics reports by how much and the speed
+the poses really step at. (plant_feet=True instead locks each planted foot with IK; the
+editor does not use it.)
+
+Connected to:
+    uses     gait.py (poses, timing), robot.py + ik.py (the model, optional foot planting)
+    used by  app.py (playback), editor.py (checks each edit), export.py (the speed table),
+             defaults.py
 """
 
 from __future__ import annotations

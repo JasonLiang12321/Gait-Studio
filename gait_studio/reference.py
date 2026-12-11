@@ -1,24 +1,28 @@
-"""The training side of an export (`gait_studio.export`): batched, on the GPU.
+"""Reads an exported motion during training: batched reference poses and contact rules, on the GPU.
 
     ref = Reference("walk.npz", device="cuda")
-    phase = (phase + ref.cadence(v) * dt) % 1.0      # (N,) per environment
+    phase = (phase + ref.cadence(v) * dt) % 1.0      # (N,) one per environment
     target = ref.lookup(v, phase)                     # dict of (N, ...) tensors
     contact = ref.contact(v, phase)                   # (N, 2) bool [left, right]
-    w = ref.contact_weight(v)                         # (N,) fade the contact reward to 0 at 0 m/s
+    w = ref.contact_weight(v)                         # (N,) fades contact rewards to 0 at 0 m/s
 
-Poses come from the table, linear in speed (between its rows, clamped to 0 .. v0) and in
-phase (periodic); quaternions are blended and re-normalised. Cadence, contacts and the
-contact weight are exact rules from the motion's numbers stored with the table:
+Poses are interpolated from the export's table (export.py): linearly in speed (clamped to
+0 .. v0) and in phase (wrapping round); quaternions are blended and re-normalised. Cadence and
+contacts are exact rules from the motion's numbers:
 
-    cadence(v)        = cadence0 * sqrt(max(v, stand_ramp) / v0)            cycles/s
-    u                 = phase (left), (phase - 0.5) % 1 (right)             since touchdown
-    contact           = u < liftoff(v)               (both feet down at v = 0)
+    cadence(v)        = cadence0 * sqrt(max(v, stand_ramp) / v0)       cycles/s
+    u                 = phase (left), (phase - 0.5) % 1 (right)        time since touchdown
+    contact           = u < liftoff(v)                  (both feet down at v = 0)
     heel / toe down   = u < heel_off(v) / foot_flat(v) <= u < liftoff(v)
-
-The timing is per speed (schema 3: slower steps keep the swing's duration and stay down
-longer, see engine.timing_at), linear in speed between table rows; older exports have one
-timing for every speed.
     contact_weight(v) = min(v / stand_ramp, 1)
+
+The timing depends on speed (slower steps keep the swing time and stay down longer; see
+engine.timing_at). Older exports have one timing for every speed.
+
+Connected to:
+    reads    the .npz written by export.py
+    used by  rl/gait_command.py (the training target), rl/export.py (copied into deploy),
+             robot/gait_robot/sim_overlay.py (the reference ghost)
 """
 
 from __future__ import annotations

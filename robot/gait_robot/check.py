@@ -1,16 +1,19 @@
-"""`gait-deploy-check`: the deploy runtime against the training env, before it runs anywhere.
+"""gait-deploy-check: the deploy runtime against the training env, before it runs anywhere.
 
-    uv run gait-deploy-check deploy/<export>      (policy.onnx, policy.yaml, trace.npz)
+    uv run gait-deploy-check deploy/<export>      (needs policy.onnx, policy.yaml, trace.npz)
 
 gait-export records trace.npz: a scripted drive in the training simulator with, per control
 step, what the robot measures (encoder angles, joint velocities, pelvis orientation, gyro),
 the keys pressed / held, and the policy's observation and action. This replays the
-measurements and keys through the runtime (DeployPolicy: the yaml's observation terms and
-the ONNX file, entering policy mode at step 0) and compares each observation term and the
-action with the training env's.
+measurements and keys through the runtime (runtime.DeployPolicy, entering policy mode at step
+0) and compares each observation term and the action with the training env's.
 
-A term of the right size but wrong (order, frame, history direction, offset) shows as a
+A term of the right size but built wrong (order, frame, history direction, offset) shows as a
 large difference. Exits non-zero if anything is over tolerance.
+
+Connected to:
+    uses     runtime.py (DeployPolicy), the trace.npz from gait_studio/rl/export.py
+    used by  the gait-deploy-check command
 """
 
 from __future__ import annotations

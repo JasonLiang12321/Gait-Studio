@@ -1,32 +1,37 @@
 """Leg odometry and "go to distance": walk a set distance straight ahead, closed loop.
 
-LegOdometry -- kinematic leg odometry, the standard stance-foot method (the measurement
-model of e.g. the MIT Cheetah / Pronto estimators, without their IMU-acceleration fusion):
+LegOdometry -- the standard stance-foot method (the measurement model of e.g. the MIT Cheetah
+and Pronto estimators, without their IMU-acceleration fusion):
 
-    forward kinematics (robot.mjb, the encoders) with the pelvis at the origin, turned by
-    the IMU orientation, gives every sole point relative to the pelvis in a world-aligned
-    frame. A foot on the ground does not move, so the pelvis moved by minus what its contact
-    point moved relative to the pelvis:  p += -(c_now - c_before), the same foot-fixed
-    point at both instants.
+    forward kinematics (robot.mjb and the encoders), with the pelvis at the origin turned by
+    the IMU orientation, gives every sole point relative to the pelvis. A foot on the ground
+    does not move, so the pelvis moved by minus what that foot's contact point moved:
+    p += -(c_now - c_before), the same foot-fixed point at both instants.
 
-The stance foot is the lower one (with STANCE_HYST of hysteresis), its contact point its
-lowest sole point (the sole's capsule ends: heel, toe). Heading is the IMU's yaw. What it
-cannot see: a foot that slips, and the IMU yaw's own drift (the real G1: a fraction of a
-degree a minute, at rest). Position is relative to wherever it was last reset.
+The stance foot is the lower one (with STANCE_HYST of hysteresis); its contact point is its
+lowest sole point (heel or toe). Heading is the IMU's yaw. It cannot see a foot that slips,
+nor the IMU yaw's own drift (on the real G1, a fraction of a degree a minute at rest).
+Position is relative to wherever it was last reset.
 
-GoTo -- the distance layer. Execute(distance, speed): the goal is `distance` ahead of
-(negative: behind) the pose measured then, on the heading then. Each control step it gives
-the policy a twist command, as a joystick would:
+GoTo -- the distance layer. Execute(distance, speed) fixes the goal `distance` ahead of
+(negative: behind) the pose measured then, along the heading then. Each control step it gives
+the policy a speed / turn command, as a joystick would:
 
     v = sign * clip(sqrt(2 * DECEL * remaining), MIN_SPEED, speed)     (braking profile)
     w = K_YAW * (heading error + K_LAT * sideways error)                (stay on the line)
 
-and stops (command 0) once within TOLERANCE, or past the goal. Any key, button or stick
-from the driver, a mode change, the guard or a policy switch cancels it.
+and stops (command 0) once within TOLERANCE, or past the goal. Any key, button or stick from
+the driver, a mode change, the guard, a policy switch, an odometry switch or a stale topic
+cancels it.
 
-The pose it steers by is switchable at runtime (the viewers' Odometry dropdown): this leg
-odometry, or a pose estimate the robot's stack already publishes (ros_odom.TopicOdometry:
-a ROS 2 nav_msgs/Odometry topic such as /g1/odom, read off DDS).
+The pose it steers by can be switched at runtime (the viewers' Odometry dropdown): this leg
+odometry, or a pose the robot's stack already publishes (ros_odom.TopicOdometry, a ROS 2
+nav_msgs/Odometry topic such as /g1/odom).
+
+Connected to:
+    uses     runtime.py (Input, the twist term), robot.mjb from the export
+    used by  robot.py (builds GoTo), runtime.Controller (update, command each step),
+             goto_panel.py (requests, status); switches to ros_odom.TopicOdometry
 """
 
 from __future__ import annotations

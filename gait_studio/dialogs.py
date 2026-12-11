@@ -1,8 +1,10 @@
-"""Native file dialogs (the desktop's own Open / Save windows), opened by the app's server.
+"""Native Open / Save file dialogs, shown on the desktop by the Gait Studio server.
 
-Gait Studio runs on your machine, so the server can show the system dialog: zenity (GTK)
-when available, else Tk. They start in `folder` (default: the current folder). Each call
-blocks until the dialog closes and returns the chosen path, or None when cancelled.
+The server runs on the same machine as the browser, so it can open the system's own dialog:
+zenity (GTK) when installed, otherwise Tk. Each call blocks until the dialog closes.
+
+Connected to:
+    used by  app.py (Open, Save, Export)
 """
 
 from __future__ import annotations

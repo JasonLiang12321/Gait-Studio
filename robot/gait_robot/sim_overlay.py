@@ -1,16 +1,20 @@
-"""gait-robot-sim's view of the policy: gait-robot's speed bar and the reference gait drawn as
+"""gait-robot-sim's view of the policy: gait-robot's speed bar, and the reference gait drawn as
 a ghost over the simulated robot, both from gait-robot's policy_status (link.py).
 
 The ghost is the export's pose at the policy's own gait clock (phase, signed reference
-speed): what the style rewards asked of the robot in training (GaitCommand's target and
-ghost), placed at the robot -- its spot and heading -- with the reference's height, tilt and
-joint angles. Turning in place blends in the export's stepping in place, as in training.
+speed): what the style rewards asked of the robot in training, placed at the robot -- its
+position and heading -- with the reference's height, tilt and joint angles. Turning in place
+blends in the export's stepping in place, as in training.
 
 The reference is the export named in the deploy's policy.yaml (source.reference), found
-beside the deploy folder, in exports/ or given with --reference, and must have the same
-gait fingerprint (gait_sha256). When gait-robot switches policy (its status names the running
-export), the ghost's reference follows. It needs gait_studio (the training environment, where
-gait-robot-sim runs anyway for its viewer).
+beside the deploy folder, in exports/ or given with --reference; it must have the same gait
+fingerprint (gait_sha256). When gait-robot switches policy, the ghost's reference follows.
+Needs gait_studio (the training environment, where gait-robot-sim runs for its viewer anyway).
+
+Connected to:
+    uses     gait_studio/reference.py (the ghost's poses), switch.py (export list),
+             viewer.py (mesh helpers), link.py's policy_status
+    used by  sim.py
 """
 
 from __future__ import annotations

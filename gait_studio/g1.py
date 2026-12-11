@@ -1,7 +1,10 @@
-"""Lightweight G1 constants (no mujoco/mjlab import).
+"""G1 constants -- joint names and order, robot id -- without importing mujoco or mjlab.
 
-`Robot` asserts at load time that the compiled mjlab model matches this order, so any
-module that only needs names (gait schema, export) can stay import-cheap.
+Modules that only need names (the gait file format, exports) import this and stay quick to
+load. robot.Robot checks at load time that the compiled model uses the same joint order.
+
+Connected to:
+    used by  gait.py, robot.py, ik.py, engine.py, defaults.py, editor.py, app.py
 """
 
 ROBOT_ID = "unitree_g1_mjlab"

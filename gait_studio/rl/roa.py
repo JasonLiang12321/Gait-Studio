@@ -1,28 +1,31 @@
 """Teacher -> student -> fine-tune training (MimicLite-style) for a policy that runs on a real G1.
 
-GAIT_ROA_STAGE selects the stage; each changes the env (`apply`) and the runner
-(`runner_cls`):
+A policy for the robot may only use the robot's own sensors, which makes it hard to train
+directly. So training is three runs in a row, chosen by GAIT_ROA_STAGE; each changes the env
+(apply) and the training algorithm (runner_cls):
 
-  teacher   observations include what only the simulator knows (base linear velocity, no
-            history), with the command delay and randomised physics of sim2real.py.
-            Trained with PPO and mirror symmetry (GaitRunner).
-  distill   the student -- the robot's real sensors with HISTORY steps (0.34 s) of the
-            gyro, gravity, joints and actions -- acts, and learns the teacher's action in
-            every state it visits (rsl_rl Distillation: DAgger with behaviour cloning). The
-            teacher reads its own observation group ("teacher"). The student's exploration
-            noise is copied from the teacher and frozen. GAIT_ROA_TEACHER: the teacher's
-            checkpoint.
+  teacher   sees what only the simulator knows (base linear velocity, no history), with the
+            command delay and randomised physics of sim2real.py. PPO with mirror symmetry
+            (symmetry.GaitRunner).
+  distill   the student -- the robot's real sensors, with HISTORY steps (0.34 s) of gyro,
+            gravity, joints and actions -- drives, and learns the teacher's action in every
+            state it visits (rsl_rl Distillation: DAgger with behaviour cloning). The teacher
+            reads its own observation group ("teacher"). The student's exploration noise is
+            copied from the teacher and frozen. GAIT_ROA_TEACHER: the teacher's checkpoint.
   finetune  PPO with mirror symmetry on the student, starting from the student's weights and
-            the teacher's critic (GAIT_ROA_TEACHER, GAIT_ROA_STUDENT: the distilled
+            the teacher's critic (GAIT_ROA_TEACHER, and GAIT_ROA_STUDENT: the distilled
             checkpoint). GAIT_ROA_STUDENT may also be a fine-tuned checkpoint, to continue
-            fine-tuning with its own critic. GAIT_ROA_FT_STD (optional): a fixed
-            exploration std instead of the learned one.
-  student   the student's env with a plain runner: to play, drive or evaluate a distilled or
+            with its own critic. GAIT_ROA_FT_STD (optional): a fixed exploration std.
+  student   the student's env with a plain runner, to play, drive or evaluate a distilled or
             fine-tuned checkpoint (GAIT_ROA_STAGE=student uv run gait-teleop ...).
 
 Distilled checkpoints are also saved in the ordinary policy format, so play / teleop / eval
-load them. `uv run gait-roa --reference ...` runs teacher, distill and finetune in a row
-(cli.py).
+load them. `uv run gait-roa --reference ...` (cli.py) runs teacher, distill and fine-tune in a
+row.
+
+Connected to:
+    uses     sim2real.py (teacher physics and delay), symmetry.py (GaitRunner)
+    used by  task.py (apply, runner_cls), cli.py's gait-roa (sets GAIT_ROA_* per run)
 """
 
 from __future__ import annotations

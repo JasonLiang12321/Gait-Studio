@@ -1,32 +1,35 @@
-"""G1 Gait Studio viewer and editor.
+"""Gait Studio: a browser editor for the G1's walk cycle.
 
     uv run gait-studio [--gait gaits/default.yaml] [--port 8080] [--ui-scale 1.2]
 
-Phase bar (bottom, full width): the step's poses (Contact, Down, Passing, Up and your
-in-betweens; drag a marker to move a pose in time, click it to pick it), play / step, undo /
-redo, copy / paste (also Ctrl+Z / Ctrl+Y / Ctrl+C / Ctrl+V) and revert.
+The page shows the robot walking the motion being edited. A motion is one left step of
+poses; the right step is its mirror image and is read-only.
 
-Second tab "② Timing & steps": once the poses are done, set steps per minute, how long each
-foot stays down and the heel-toe roll; edits preview the loop walking. A motion's speed is not
-set: it is the speed its steps walk at (how fast the planted feet move back x cadence).
+- Phase bar (bottom): the step's poses -- Contact, Down, Passing, Up and any in-betweens.
+  Drag a marker to move a pose in time, click it to pick it. Play / step, undo / redo,
+  copy / paste (Ctrl+Z / Ctrl+Y / Ctrl+C / Ctrl+V) and revert.
+- "Timing & steps" tab: steps per minute, how long each foot stays down and the heel-toe
+  roll, previewed as a walking loop. The walking speed is not set directly: it follows from
+  the poses (how fast the planted feet move back, times the cadence).
+- Side panel: Style sliders (height, lean, knee lift, heel kick, arms, elbows, bounce, sway,
+  step length, step time) that change every pose at once, and the speed the motion walks
+  at. "Watch at" plays it slower, down to standing still (engine.motion_at_speed).
+  Playback either keeps planted feet on the floor or plays the poses exactly as posed and
+  reports how far the feet slide.
+- 3D view: click a body part to select it; a ring appears on each of its joints. Drag a ring
+  round like a dial to turn that joint (Esc cancels). The pelvis gets a move / rotate gizmo.
+  Shift+click or Shift+drag selects several parts. Joints at a limit are shaded red. While a
+  pose is edited its planted feet stay put: turning a planted leg moves the pelvis instead.
 
-Side panel: Style sliders (height, lean, knee lift, heel kick, arms, elbows, bounce, sway,
-step length, step time) that show the motion's values and change every pose at once; your
-motion and the speed it walks at (step length / step time). "Watch at" plays it slower, down
-to standing still at 0: shorter and slower steps in the same ratio, the style in full down to
-STAND_RAMP, then fading into standing (see engine.motion_at_speed). Playback locks planted feet
-to the ground (or plays the poses as posed, with slides reported).
+Connected to:
+    uses     editor.py (every edit, undo / redo), engine.py (playback, "Watch at"), gait.py
+             (open / save gait.yaml), export.py (the Export button), viz.py (ghosts, pose strip),
+             dialogs.py (Open / Save windows), robot.py + ik.py (the model, drag IK),
+             defaults.py (the default gait file)
+    used by  the gait-studio command
 
-Click a body part to select it: it lights up orange and a ring appears on each of its joints
-(all sharing the part's centre, each across its joint's axis). Grab a ring and circle the
-pointer around it like a dial to turn that one joint (Esc cancels). The pelvis gets a
-move/rotate gizmo instead. Shift+click adds or removes parts, Shift+drag boxes several,
-clicking empty space clears. Copy copies the selected parts (everything when nothing is
-selected). Links whose joint is at a limit are shaded red. While editing a pose, its stance
-feet stay planted; turning a planted leg's joint moves the pelvis instead.
 
-The right step is the mirror of the left step and is read-only.
-Later goals add tabs and folders to this GUI without restructuring it (contract A11).
+Entry point: main() (gait-studio).
 """
 
 from __future__ import annotations

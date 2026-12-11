@@ -1,6 +1,6 @@
-"""`gait-robot-sim2sim`: a scripted gantry start and drive of an exported policy -- the
-simulator (gait-robot-sim) and the policy loop as in a manual session, over the same ZMQ
-link -- with metrics per segment.
+"""gait-robot-sim2sim: a scripted gantry start and drive of an exported policy, with metrics per
+segment -- the simulator (gait-robot-sim) and the policy loop as in a manual session, over the
+same ZMQ link.
 
     uv run gait-robot-sim2sim deploy/<export> [--noslip N] [--viewer PORT]
 
@@ -8,14 +8,17 @@ link -- with metrics per segment.
            pose; the band is lowered until the feet carry most of the weight; "policy"; the
            band is released
   drive    TIMELINE: stand, walk 0.3 / 0.6 m/s, turn left while walking, 0.85 m/s, stop,
-           turn right in place, stand, walk backwards 0.20 m/s (step 19; an export without
-           a backwards range stands), stand (as keyboard keys: runtime.TwistCommand)
+           turn right in place, stand, walk backwards 0.20 m/s (an export without a
+           backwards range stands), stand -- sent as keyboard keys (runtime.TwistCommand)
 
 Per segment (after SETTLE s): speed and yaw rate against the command, sideways drift,
-stance-foot slip, steps per second, the lowest pelvis height and falls. A foot counts as
-down within DOWN_HEIGHT of its standing height, the same rule in any simulator.
-(gait-sim2sim in the training environment runs this and the same drive in the training
-simulator, for reference.)
+stance-foot slip, steps per second, the lowest pelvis height and falls. A foot counts as down
+within DOWN_HEIGHT of its standing height, the same rule in any simulator. (gait-sim2sim, in
+the training environment, runs this and the same drive in the training simulator.)
+
+Connected to:
+    uses     sim.py (the simulator), link.py + runtime.py (the policy loop)
+    used by  the gait-robot-sim2sim command, gait_studio/rl/sim2sim.py
 """
 
 from __future__ import annotations

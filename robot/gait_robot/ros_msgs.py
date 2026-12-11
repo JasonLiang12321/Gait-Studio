@@ -1,8 +1,13 @@
-"""nav_msgs/msg/Odometry and what it is made of, as CycloneDDS IDL types under ROS 2's DDS
-type names (<package>::msg::dds_::<Name>_), field for field as the ROS .msg files: what a
-ROS 2 node puts on the wire. Imported only when an odometry topic is read (ros_odom.py):
-it needs cyclonedds. (No `from __future__ import annotations`: cyclonedds reads the field
-types from the annotations themselves.)
+"""nav_msgs/msg/Odometry and the types inside it, as CycloneDDS IDL types under ROS 2's DDS
+names (<package>::msg::dds_::<Name>_), field for field as in ROS's .msg files: exactly what a
+ROS 2 node puts on the wire.
+
+Imported only when an odometry topic is read or written (ros_odom.py), since it needs
+cyclonedds. (No `from __future__ import annotations`: cyclonedds reads the field types from
+the annotations themselves.)
+
+Connected to:
+    used by  ros_odom.py
 """
 
 from dataclasses import dataclass

@@ -1,17 +1,20 @@
 """Step rhythm: a penalty for short steps, and training metrics for taps and limps.
 
-- `no_short_steps` (reward term, a bounded penalty): at each touchdown, how much shorter than
-  SHORT x the export's swing that foot's time in the air was (0..1). Discourages balancing
-  by putting a foot down early or tapping; uneven left/right timing (limps) is scored by
-  style_rewards.step_symmetry instead.
-- `rhythm_metric` (logged metric, not a reward): per command group (slow, walk, turn in
-  place), running rates of taps (a foot landing again < TAP cycle after its last
-  touchdown), limps (a touchdown more than LIMP cycle off half a cycle after the other
-  foot's) and the mean left/right timing asymmetry.
+- no_short_steps (reward term, a bounded penalty): at each touchdown, how much shorter than
+  SHORT x the export's swing time that foot's time in the air was (0..1). Discourages
+  balancing by putting a foot down early or tapping. Uneven left / right timing (limping) is
+  scored by style_rewards.step_symmetry instead.
+- rhythm_metric (logged only, not a reward): per command group (slow, walk, turn in place),
+  running rates of taps (a foot landing again less than TAP cycles after its last
+  touchdown), limps (a touchdown more than LIMP cycles away from half a cycle after the
+  other foot's) and the mean left / right timing asymmetry.
 
 Steps are counted in cycles of the gait clock, only while the clock runs, only after two
 touchdowns since it (re)started, and not for PUSH_GRACE s after a push (a recovery step is
 allowed). Contacts shorter than BOUNCE s are treated as chatter, not steps.
+
+Connected to:
+    used by  task.py (reward term and logged metric)
 """
 
 from __future__ import annotations

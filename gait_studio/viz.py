@@ -1,8 +1,10 @@
-"""Viewer-side helpers that don't belong in mjviser (contract A11).
+"""Drawing helpers for the Gait Studio viewer that mjviser does not provide.
 
-`RobotSkin` draws a robot pose as translucent single-colour meshes (one per body). It's
-used for prev/next keyframe ghosts now, and later for the reference ghost next to a
-running policy. mjviser's batched handles share one opacity, so ghosts live here.
+mjviser's batched meshes share one opacity, so translucent ghosts are drawn here.
+
+Connected to:
+    uses     robot.py
+    used by  app.py
 """
 
 from __future__ import annotations

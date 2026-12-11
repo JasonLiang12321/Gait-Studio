@@ -1,15 +1,15 @@
-"""`gait-eval`: how well a trained policy walks at each speed, and how close to the style.
+"""gait-eval: how well a trained policy walks at each speed, and how close it is to the style.
 
     uv run gait-eval --reference exports/my_walk.npz [--checkpoint PATH] [--robots 16]
 
-Rolls the policy out at fixed commands (no pushes, no observation noise) -- standing,
-speed bands 0.1 .. v0 walking straight, walking while turning, turning in place -- and
-after a warm-up reports per command:
+Drives the policy at fixed commands -- standing, walking straight at speeds from 0.1 to v0,
+walking while turning, turning in place -- with no pushes and no observation noise, and after
+a warm-up reports per command:
 
-  speed, turn       achieved forward speed (m/s) and yaw rate (rad/s), mean
-  falls             falls (events; a robot that falls is reset and keeps going)
-  legs°, upper°     joint-angle RMS error vs the reference (degrees)
-  bodies cm         key-body position error vs the reference (relative to the pelvis)
+  speed, turn       forward speed (m/s) and yaw rate (rad/s) achieved, mean
+  falls             falls (a robot that falls is reset and keeps going)
+  legs°, upper°     joint-angle RMS error against the reference (degrees)
+  bodies cm         key-body position error against the reference (relative to the pelvis)
   height cm         pelvis height error
   contacts %        feet whose ground contact matches the reference (walking only)
   feet cm           standing only: how far the feet moved (should be ~0)
@@ -18,17 +18,21 @@ reliability, averaged over time:
 
   slip cm/s         how fast feet on the ground slide (sole sites), mean
   drift cm/s        sideways speed averaged over the run, per robot (sway cancels out)
-  veer °/s          turning that wasn't asked for, per robot (walk / stand only)
+  veer °/s          turning that was not asked for, per robot (walking / standing only)
   still °/s         standing only: mean joint speed (should be ~0: no fidgeting)
 
 and per step (a time average hides a foot dragged at liftoff):
 
-  slide cm/step     how far a foot slides on the floor per step of its own, mean
+  slide cm/step     how far a foot slides on the floor per step, mean
   >2cm %            share of steps that slide more than 2 cm
-  late s/step       time a foot stays on the floor after the reference has lifted it
+  late s/step       how long a foot stays down after the reference has lifted it
 
-The table is printed and saved as JSON next to the checkpoint. The default checkpoint is
-the newest in logs/rsl_rl/gait_style_<export>/.
+The table is printed and saved as JSON next to the checkpoint. The default checkpoint is the
+newest in logs/rsl_rl/gait_style_<export>/.
+
+Connected to:
+    uses     task.py (the env), style_rewards.py (error measures)
+    used by  the gait-eval command, teleop.py (checkpoint lookup)
 """
 
 from __future__ import annotations

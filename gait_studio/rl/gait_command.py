@@ -1,22 +1,27 @@
-"""The "gait" command: each robot's phase clock and its reference target from the export.
+"""The "gait" command: each robot's gait clock and its reference target from the export.
 
-Per robot, every step:
+For each robot, every step:
 
     v_signed <- the commanded forward speed, rate-limited to ACCEL m/s² (a speed change
               eases in; the reference never jumps to another stride); negative walks
               backwards (down to -back_speed). v_ref = |v_signed|, direction = its sign.
-    phase  <- (phase + direction * cadence(v_ref) * dt) % 1   random at each episode start;
+    phase  <- (phase + direction * cadence(v_ref) * dt) % 1    random at each episode start;
               held while standing (v_ref 0, no turn)
-    target <- Reference.lookup(v_ref, phase)              joints, pelvis, key bodies
+    target <- Reference.lookup(v_ref, phase)               joints, pelvis, key bodies
     ref_contact, contact_weight(v_ref), turn_in_place      for the style rewards
 
-Backwards (step 19): the same motion with time reversed -- the clock runs back through the
-cycle, so every pose and planted foot is the export's, and the target's velocities (pelvis,
-joints, angular momentum, torso rate) change sign.
+Walking backwards plays the same motion in reverse: the clock runs back through the cycle,
+so every pose and planted foot is the export's, and the target's velocities (pelvis, joints,
+angular momentum, torso rate) change sign.
 
-The command the policy observes is (sin 2π·phase, cos 2π·phase). It reads the speed /
-turn command ("twist"), so it must come after it in the command dict. With debug_vis on
-it also draws the reference as a ghost robot in the viewer.
+The policy observes (sin 2π·phase, cos 2π·phase). The command reads the speed / turn command
+("twist"), so it must come after it in the command dict. With debug_vis on it also draws the
+reference as a ghost robot in the viewer.
+
+Connected to:
+    uses     ../reference.py (lookup, cadence, contacts)
+    used by  task.py (the "gait" command), style_rewards.py + trust_rewards.py (the target),
+             export.py
 """
 
 from __future__ import annotations

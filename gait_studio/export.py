@@ -1,13 +1,17 @@
-"""Export a motion for RL training: one `.npz` file with only what training needs.
+"""Export a motion for RL training: one .npz with everything training needs from it.
 
-The reference poses at every speed 0 .. v0 (every SPEED_STEP m/s, plus v0) × PHASES phases,
-the few numbers the rules need (cadence, contacts, standing fade), names, and the source
-gait.yaml text. Read it with `gait_studio.reference.Reference`.
+Contents: the reference pose at every speed from 0 to the motion's speed v0 (every
+SPEED_STEP m/s, plus v0) at PHASES points of the cycle; the numbers the cadence and contact
+rules need (cadence, contact timing, the standing fade); joint and body names; and the source
+gait.yaml text. Training reads it with reference.Reference.
 
-Frames: the *travel frame* has x along the walking direction, z up, y left, floor at z = 0.
-Positions are relative to ground moving back at the speed (`pelvis_pos` x is the pelvis'
-surge about v * t); body positions are relative to the pelvis, axes not rotated with it.
-Quaternions wxyz.
+Frames: x along the walking direction, y left, z up, floor at z = 0. The pelvis position is
+relative to ground moving back at the speed (pelvis_pos x is the pelvis' surge about v * t);
+body positions are relative to the pelvis, axes not turned with it. Quaternions are w x y z.
+
+Connected to:
+    uses     engine.py (the motion at each speed), gait.py, robot.py, ik.py
+    used by  app.py (Export button), editor.py; read by reference.py in training
 """
 
 from __future__ import annotations

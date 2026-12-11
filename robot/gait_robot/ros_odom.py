@@ -1,18 +1,22 @@
-"""A ROS 2 odometry topic (nav_msgs/msg/Odometry, e.g. /g1/odom) read straight off DDS: no ROS
-install, nothing sourced. CycloneDDS's Python binding (unitree_sdk2py's, the g1 extra) with
-the message spelled out below in ROS 2's DDS naming:
+"""A ROS 2 odometry topic (nav_msgs/msg/Odometry, e.g. /g1/odom) read straight off DDS -- no
+ROS install, nothing to source. Uses CycloneDDS's Python binding (installed with
+unitree_sdk2py, the g1 extra) with the message types of ros_msgs.py:
 
     ROS topic /g1/odom            ->  DDS topic "rt/g1/odom"
     nav_msgs/msg/Odometry         ->  DDS type  "nav_msgs::msg::dds_::Odometry_"
+    ROS_DOMAIN_ID                 ->  DDS domain id
 
-ROS_DOMAIN_ID is the DDS domain id. The reader is best effort, newest only (it matches a
-reliable or best-effort ROS publisher, rmw_cyclonedds or rmw_fastrtps). A polling thread
-keeps the newest sample; TopicOdometry gives the go-to layer (odometry.GoTo) the same
-pose() as LegOdometry: x, y in the topic's frame (header.frame_id, e.g. odom) and the yaw
-of pose.orientation.
+The reader is best effort, newest only, so it matches a reliable or best-effort ROS publisher
+(rmw_cyclonedds or rmw_fastrtps). A polling thread keeps the newest sample.
 
+Connected to:
+    uses     ros_msgs.py (message types), cyclonedds
+    used by  robot.py (TopicOdometry as a GoTo source), sim.py (dds_writer for --publish-odom)
+
+
+Entry point (check a topic before driving with it):
     python -m gait_robot.ros_odom [--topic /g1/odom] [--domain-id N] [--interface IF]
-        prints what arrives (rate, pose, frames): check the topic before driving with it
+        prints what arrives: rate, pose, frames
 """
 
 from __future__ import annotations

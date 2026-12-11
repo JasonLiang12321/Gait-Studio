@@ -1,27 +1,33 @@
-"""Export a trained policy for the real G1: everything robot/gait_robot needs to run it.
+"""gait-export: package a trained policy for the real G1 -- everything robot/gait_robot needs.
 
-    uv run gait-export --reference exports/my_walk.npz --checkpoint logs/.../model_1999.pt \
-        [--out deploy/my_walk]
+    uv run gait-export --reference exports/my_walk.npz \\
+                       --checkpoint logs/.../model_1999.pt [--out deploy/my_walk]
 
 Writes to OUT:
 
 - policy.onnx: input "policy" (the actor observation, unbatched), output "action" (one per
-  joint). The observation normaliser is inside, so the deploy side feeds raw observations.
-  Opset 18 / IR <= 9, which the G1's onboard ONNX Runtime 1.16 also loads.
+  joint). The observation normaliser is built in, so the robot side feeds raw observations.
+  Opset 18 / IR <= 9, which the G1's onboard ONNX Runtime 1.16 can load.
 - policy.yaml: joint order (the policy's, which is the G1's motor order), PD gains, default
-  pose, action scale, joint limits, the control rate, and the observation terms in the
-  policy's order, each naming the robot/gait_robot/runtime.py term that rebuilds it from
-  the robot's measurements. History is listed oldest first, as mjlab stacks it.
-- robot.mjb: the training simulator's robot and floor (one robot, nominal physics: motors,
-  rotor inertia, contacts exactly as trained), for its MuJoCo stand-in (robot/gait_robot/sim.py).
-- trace.npz: a scripted 15 s drive in the training env (record_trace) with what the robot
-  measured, the keys, and each observation and action, for gait-deploy-check.
-- <reference>.npz: the export the policy was trained on (copied), for gait-robot-sim's
-  reference ghost (found here first; policy.yaml's source names it, with its gait_sha256).
+  pose, action scale, joint limits, control rate, and the observation terms in the policy's
+  order, each naming the robot/gait_robot/runtime.py term that rebuilds it from the robot's
+  measurements. History is listed oldest first, as mjlab stacks it.
+- robot.mjb: the training simulator's robot and floor (one robot, nominal physics), for the
+  MuJoCo stand-in (robot/gait_robot/sim.py).
+- trace.npz: a scripted 15 s drive in the training env (what the robot measured, the keys,
+  each observation and action), for gait-deploy-check.
+- <reference>.npz: a copy of the export the policy was trained on, for gait-robot-sim's
+  reference ghost (policy.yaml's source names it, with its gait_sha256).
 
-The policy must see only what a G1 measures (the student: GAIT_ROA_STAGE=student, the
-default here); a term the robot cannot provide (base linear velocity) stops the export.
-The ONNX file is checked against the PyTorch policy on observations from a short rollout.
+The policy may only use what a G1 can measure (the distilled student network,
+GAIT_ROA_STAGE=student by default here); a term the robot cannot provide, such as base
+linear velocity, stops the export. The ONNX file is checked against the PyTorch policy on
+observations from a short rollout.
+
+Connected to:
+    uses     task.py (the env), gait_command.py, ../reference.py, and
+             robot/gait_robot/runtime.py (each observation term must exist there)
+    used by  the gait-export command; its output is what robot/gait_robot runs
 """
 
 from __future__ import annotations
