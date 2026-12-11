@@ -19,6 +19,8 @@ it, and whether the inputs look sane -- in the browser (http://localhost:8091).
   (switch.py: commands 0, brought to a stand, the new one ramped in). Orange while switching.
 - Decoupled arms (WBC): a checkbox and one slider per arm joint; the arms follow the
   sliders, the legs and waist the policy (runtime.ArmOverride, arm_panel.py).
+- Go to distance: walk a set distance straight ahead on leg odometry (odometry.py,
+  goto_panel.py), Execute / Stop, and how far it has come.
 - Controls: the same as the keys (Init / Policy / Damp, walk / walk back, set speed, turn),
   and a green speed bar: the commanded speed, a tick at the set speed, full width the top
   speed; orange, with "BACK CAP", when walking backwards is held at max_back_speed.
@@ -131,7 +133,7 @@ class Viewer:
     `__call__(t)` is an events source like the keyboard's: (mode, Input, source)."""
 
     def __init__(self, export_dir: Path, policy, port: int, remote: bool = False,
-                 hosts: list[str] | None = None, switcher=None, arms=None):
+                 hosts: list[str] | None = None, switcher=None, arms=None, goto=None):
         import mujoco
         import viser
 
@@ -139,6 +141,7 @@ class Viewer:
         self.pol = policy
         self.switcher = switcher
         self.arms = arms  # runtime.ArmOverride: the "Decoupled arms" sliders
+        self.goto = goto  # odometry.GoTo: the "Go to distance" folder
         if switcher is not None:
             switcher.on_switch.append(lambda p: setattr(self, "pol", p))
         m = self.m = mujoco.MjModel.from_binary_path(str(Path(export_dir) / "robot.mjb"))
@@ -222,6 +225,8 @@ class Viewer:
                     if text != shown:
                         self.panel.content = shown = text
                     self.joint_panel.content = self.joints(snap)
+                    if self.goto is not None:
+                        self.goto_panel.show(snap.get("goto"))
                     self.timing_panel.content = self.timing(snap)
                 except Exception as e:  # noqa: BLE001 -- drawing must never stop the robot
                     print(f"viewer: {e!r}\r")
@@ -434,6 +439,13 @@ class Viewer:
             turn.on_click(lambda e: self._set(turn=e.target.value))
             if self.keys is not None:
                 add_teleop(self.server, self.keys.port)
+        if self.goto is not None:
+            from gait_robot.goto_panel import GoToPanel
+
+            top = _speeds(self.pol)["max_speed"] or 0.7
+            self.goto_panel = GoToPanel(gui, send=self.goto.request, max_speed=top,
+                                        sources=tuple(self.goto.sources),
+                                        source=self.goto.source)
         if self.arms is not None:
             from gait_robot.arm_panel import ArmPanel
 
@@ -531,5 +543,6 @@ def snapshot(s, ctl) -> dict:
             "tripped": ctl.tripped,
             "perf": dict(ctl.perf.report),
             "twist": np.array(ctl.policy.twist, float),
+            "goto": None if getattr(ctl, "goto", None) is None else ctl.goto.status(),
             **_speeds(ctl.policy), "late": ctl.overruns,
             "stale": ctl.stale}

@@ -66,6 +66,7 @@ class Input:
     presses: list[str] = field(default_factory=list)
     held: set[str] = field(default_factory=set)
     stick: tuple[float, float] | None = None  # (left stick forward, right stick right), -1..1
+    twist: tuple[float, float] | None = None  # (m/s, rad/s) as is: the go-to layer (odometry.py)
 
 
 class Backend(Protocol):
@@ -169,7 +170,9 @@ class TwistCommand:
         self.back_capped = False
 
     def update(self, s, inp: Input, policy):
-        if inp.stick is not None:
+        if inp.twist is not None:
+            want, w = inp.twist
+        elif inp.stick is not None:
             dz = lambda x: 0.0 if abs(x) < STICK_DEADZONE else x
             x = dz(inp.stick[0])
             want = x * (self.max_speed if x >= 0 else self.max_back_speed)
@@ -466,11 +469,14 @@ class Controller:
         self.trip_new = False  # tripped on the last step
         self.perf = Perf()  # the loop's timing breakdown (as ~/sim2real's perf_dict)
         self.arms = ArmOverride(policy)  # decoupled arms (the viewers' sliders)
+        self.goto = None  # odometry.GoTo: walk a set distance (the viewers' Go to distance)
 
     def set_mode(self, mode: str, s: RobotState) -> None:
         if mode not in ("damp", "init", "policy"):
             raise ValueError(mode)
         self.ramp = 0
+        if self.goto is not None:
+            self.goto.cancel(f"mode {mode}")
         if mode == "init":
             self.init_count = 0
         self._hist = []
@@ -487,10 +493,14 @@ class Controller:
 
     def step(self, s: RobotState, inp: Input) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         self.trip_new = False
+        if self.goto is not None:
+            self.goto.update(s)  # leg odometry, every step
         out = self._target(s, inp)
         if self.mode == "policy":
             why = self._guard(s)
             if why:  # this step's command is not sent: damping instead
+                if self.goto is not None:
+                    self.goto.cancel("guard")
                 self.tripped, self.trip_new = why, True
                 self.set_mode("damp", s)
                 out = self._target(s, Input())
@@ -532,6 +542,10 @@ class Controller:
 
     def _target(self, s: RobotState, inp: Input):
         p = self.policy
+        if self.goto is not None:  # walk a set distance: its twist instead of the driver's
+            why = ("" if self.mode == "policy" and self.ramp == 0 else
+                   "ramping" if self.mode == "policy" else f"mode {self.mode}: start policy")
+            inp = self.goto.command(inp, p, ready=not why, why_not=why)
         if self.mode == "policy":
             ramping = self.ramp > 0
             with self.perf.time("observe"):

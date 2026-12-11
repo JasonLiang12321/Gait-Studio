@@ -19,13 +19,19 @@ own viewer does; browser_keys.py). "Policy (gait-robot)" shows gait-robot's spee
 draws the reference gait at the policy's gait clock as a ghost over the robot (sim_overlay.py;
 the export's reference is found automatically, or --reference), and switches gait-robot to
 another export under the same deploy folder (Switch: link.py's policy_ctl). "Decoupled arms
-(WBC)" sends its checkbox and arm sliders to gait-robot the same way (runtime.ArmOverride).
+(WBC)" sends its checkbox and arm sliders to gait-robot the same way (runtime.ArmOverride),
+and "Go to distance" its Execute / Stop (odometry.GoTo), shown with the distance really
+walked (the simulator's ground truth) beside the odometry's.
 --record saves the ground truth (pelvis pose, feet) at 50 Hz when the program stops.
+--publish-odom /g1/odom publishes the ground-truth pelvis pose as a ROS 2 nav_msgs/Odometry
+topic on DDS at 50 Hz (ros_odom.py; needs cyclonedds): a stand-in for the robot stack's
+estimate, to try gait-robot's "/g1/odom" odometry in the simulator.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import time
 from pathlib import Path
 
@@ -118,7 +124,8 @@ class Sim:
 
 def serve(export_dir: Path, viewer_port: int | None, noslip: int | None = None,
           record: Path | None = None, stop=None, ready=None, keys_port: int | None = None,
-          reference: Path | None = None) -> None:
+          reference: Path | None = None, odom_topic: str | None = None,
+          odom_domain: int = 0) -> None:
     """The real-time loop: PD + band + step at PD_HZ, low_state out every step, low_cmd and
     sim_ctl in. Until Ctrl-C (or `stop` is set, for scripted runs)."""
     sim = Sim(Path(export_dir), noslip)
@@ -129,6 +136,13 @@ def serve(export_dir: Path, viewer_port: int | None, noslip: int | None = None,
     log = []
     dt = sim.m.opt.timestep
     rec_every, view_every = PD_HZ // RECORD_HZ, PD_HZ // VIEW_HZ
+    odom = None
+    if odom_topic:
+        from gait_robot.ros_odom import dds_writer
+
+        odom = dds_writer(odom_topic, odom_domain)
+        print(f"publishing the ground truth on {odom_topic} (DDS rt{odom_topic}, "
+              f"domain {odom_domain}) at {RECORD_HZ} Hz")
     if ready is not None:
         ready.set()
     print(f"simulator running ({PD_HZ} Hz); waiting for gait-robot --robot sim")
@@ -150,9 +164,15 @@ def serve(export_dir: Path, viewer_port: int | None, noslip: int | None = None,
                         print(f"switch to {name}: gait-robot is not connected")
                 for msg in gui.arm_requests():
                     link.policy_request(arms=msg)
+                for msg in gui.goto_requests():
+                    if not link.policy_request(goto=msg):
+                        print("go to distance: gait-robot is not connected")
             sim.step()
             k += 1
             link.publish(k, *sim.state())
+            if odom is not None and k % rec_every == 0:
+                d = sim.d  # (qvel: world-frame linear, body-frame angular velocity)
+                odom(d.qpos[:3], d.qpos[3:7], d.qvel[:3], d.qvel[3:6])
             if record is not None and k % rec_every == 0:
                 log.append((time.time(), sim.d.qpos[:7].copy(), sim.d.xpos[sim.feet].copy(),
                             sim.band_on))
@@ -217,6 +237,13 @@ class _Viewer:
             self._arm_msgs: list[dict] = []
             cfg = yaml.safe_load((Path(export_dir) / "policy.yaml").read_text())
             self.arm_panel = ArmPanel(gui, *from_policy_yaml(cfg), send=self._arms)
+            from gait_robot.goto_panel import GoToPanel
+
+            top = next((t["max_speed"] for t in cfg["observation"].values()
+                        if t.get("type") == "twist_command"), 0.7)
+            self._goto_msgs: list[dict] = []
+            self._goto_start: tuple[int, np.ndarray, float] | None = None  # id, xy, yaw
+            self.goto_panel = GoToPanel(gui, send=self._goto, max_speed=top)
         self._shown = (sim.band_on, sim.band_len)
         print(f"viewer: http://localhost:{port}")
 
@@ -237,6 +264,31 @@ class _Viewer:
         with self._arm_lock:
             self._arm_msgs.append(msg)
 
+    def _goto(self, **msg) -> None:
+        with self._arm_lock:
+            self._goto_msgs.append(msg)
+
+    def goto_requests(self) -> list[dict]:
+        """Go to distance's Execute / Stop, for the simulator's loop to send."""
+        if not hasattr(self, "_arm_lock"):
+            return []
+        with self._arm_lock:
+            out, self._goto_msgs = self._goto_msgs, []
+        return out
+
+    def _goto_truth(self, st: dict | None) -> float | None:
+        """The distance the pelvis really walked along its heading since the go-to began
+        (from the first status that shows it: a few ms late)."""
+        if not st or not st.get("id"):
+            return None
+        d = self.sim.d
+        if self._goto_start is None or self._goto_start[0] != st["id"]:
+            w, x, y, z = d.qpos[3:7]
+            yaw = float(np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
+            self._goto_start = (st["id"], d.qpos[:2].copy(), yaw)
+        _, xy0, yaw0 = self._goto_start
+        return float((d.qpos[:2] - xy0) @ (np.cos(yaw0), np.sin(yaw0)))
+
     def arm_requests(self) -> list[dict]:
         """Decoupled-arms changes from the sliders, for the simulator's loop to send."""
         if not hasattr(self, "_arm_lock"):
@@ -255,6 +307,8 @@ class _Viewer:
             track = sc.camera_tracking_enabled and sc._tracked_body_id is not None
             offset = -self.sim.d.xpos[sc._tracked_body_id] if track else None
             self.policy.update(status, age, self.sim.d.qpos, offset)
+            st = status.get("goto") if status and age < 1.0 else None
+            self.goto_panel.show(st, self._goto_truth(st))
 
 
 def main() -> None:
@@ -269,11 +323,18 @@ def main() -> None:
     ap.add_argument("--keys-port", type=int, default=KEY_PORT,
                     help="gait-robot's browser-key port (its --viewer-port + 1), for the "
                          "window's keyboard teleop")
+    ap.add_argument("--publish-odom", metavar="TOPIC",
+                    help="publish the ground-truth pelvis pose as this ROS 2 "
+                         "nav_msgs/Odometry topic on DDS (e.g. /g1/odom; needs cyclonedds)")
+    ap.add_argument("--odom-domain-id", type=int,
+                    default=int(os.environ.get("ROS_DOMAIN_ID", "0")),
+                    help="its DDS domain (ROS_DOMAIN_ID; default: that variable, else 0)")
     ap.add_argument("--reference", type=Path,
                     help="the export (.npz) for the reference-gait ghost (default: the one "
                          "policy.yaml names, from exports/)")
     a = ap.parse_args()
     serve(a.export_dir, None if a.no_viewer else a.port, a.noslip, a.record,
+          odom_topic=a.publish_odom, odom_domain=a.odom_domain_id,
           keys_port=a.keys_port, reference=a.reference)
 
 

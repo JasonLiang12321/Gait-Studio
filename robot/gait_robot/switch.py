@@ -110,6 +110,8 @@ class Switcher:
         mode, inp, *src = self.events(t)
         if self.busy:
             inp = Input()  # every command 0 while switching
+            if getattr(self.ctl, "goto", None) is not None:
+                self.ctl.goto.cancel("policy switch")
         return (mode, inp, *src)
 
     def step(self, t: float, s) -> None:

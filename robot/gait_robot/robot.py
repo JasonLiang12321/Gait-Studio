@@ -22,6 +22,12 @@ let go of a / d with w still down and the robot stops (press w again). The viewe
 "Keyboard teleop in the browser" takes the same keys from the browser, without that limit
 (browser_keys.py).
 
+The viewers' "Go to distance" folder walks a set distance straight ahead, closed loop on leg
+odometry (odometry.py); any key, button or stick takes over. Its Odometry dropdown switches,
+at runtime, to the robot stack's own estimate: --odom-topic (default /g1/odom), a ROS 2
+nav_msgs/Odometry topic read straight off DDS (ros_odom.py: no ROS install, nothing to
+source; needs cyclonedds, the g1 extra), on --odom-domain-id (ROS_DOMAIN_ID).
+
 The viewers' "Decoupled arms (WBC)" folder hands the arm joints to sliders while the policy
 keeps the legs (runtime.ArmOverride).
 
@@ -41,6 +47,7 @@ Length, then untick Enabled once it stands). --record saves every step.
 from __future__ import annotations
 
 import argparse
+import os
 import threading
 import time
 from pathlib import Path
@@ -225,6 +232,8 @@ def policy_status(ctl: Controller, tw: TwistCommand | None, clock: GaitPhase | N
                    back_capped=tw.back_capped)
     if clock is not None:
         out.update(phase=clock.phase, v_ref=float(clock.v_ref), direction=clock.direction)
+    if getattr(ctl, "goto", None) is not None:
+        out["goto"] = ctl.goto.status()
     return out
 
 
@@ -247,6 +256,16 @@ def main() -> None:
     ap.add_argument("--domain-id", type=int, default=0)
     ap.add_argument("--sim-host", default="127.0.0.1", help="sim: where gait-robot-sim runs")
     ap.add_argument("--record", type=Path, help="save every step to this .npz")
+    ap.add_argument("--odom-topic", default="/g1/odom",
+                    help="Go to distance's other odometry: the stack's nav_msgs/Odometry "
+                         "ROS 2 topic, read off DDS (none: leg odometry only)")
+    ap.add_argument("--odom-domain-id", type=int,
+                    default=int(os.environ.get("ROS_DOMAIN_ID", "0")),
+                    help="its DDS domain = ROS_DOMAIN_ID (default: that variable, else 0)")
+    ap.add_argument("--odom-interface", default=None,
+                    help="network interface for it (default: g1 --interface, sim any)")
+    ap.add_argument("--odom-source", choices=("leg", "topic"), default="leg",
+                    help="the odometry Go to distance starts with (switchable in the viewer)")
     ap.add_argument("--viewer-port", type=int, default=VIEWER_PORT)
     ap.add_argument("--no-viewer", action="store_true",
                     help="no viewer (and no policy preview in damp / init)")
@@ -262,6 +281,19 @@ def main() -> None:
             ap.error("--remote needs the real G1 (--robot g1)")
         from gait_robot.link import SimBackend
         backend = SimBackend(pol.joint_names, a.sim_host)
+    # (after the G1 backend: its DDS participant must come first, g1.py)
+    from gait_robot.odometry import LEG, GoTo, LegOdometry
+    others = {}
+    if a.odom_topic != "none":
+        from gait_robot.ros_odom import TopicOdometry
+        topic = TopicOdometry(a.odom_topic, a.odom_domain_id,
+                              a.odom_interface or (a.interface if a.robot == "g1" else None))
+        others[a.odom_topic] = topic
+        print(f"odometry: {a.odom_topic} on DDS domain {a.odom_domain_id}"
+              + (f" -- unavailable: {topic.error}" if topic.error else "") + "\r")
+    source = LEG if a.odom_source == "leg" else a.odom_topic
+    ctl.goto = GoTo(LegOdometry.from_export(a.export_dir, pol.joint_names), others,
+                    source if source in others or source == LEG else LEG)
     from gait_robot.switch import Switcher
     switcher = Switcher(ctl, a.export_dir)
     viewer = None
@@ -271,7 +303,7 @@ def main() -> None:
         if a.robot == "g1":  # on the robot: its own addresses, to open from the laptop
             hosts = [ip for _, ip in local_ips()] or None
         viewer = Viewer(a.export_dir, pol, a.viewer_port, remote=a.remote, hosts=hosts,
-                        switcher=switcher, arms=ctl.arms)
+                        switcher=switcher, arms=ctl.arms, goto=ctl.goto)
     inputs = Remote(backend) if a.remote else Keyboard()
     switcher.events = Events(inputs, viewer)  # commands 0 while switching
     events = switcher
@@ -284,6 +316,9 @@ def main() -> None:
 
     def on_step(t, s, c):
         for msg in requests() if requests is not None else ():
+            if isinstance(msg.get("goto"), dict):  # the sim viewer's Go to distance
+                ctl.goto.request(**{k: v for k, v in msg["goto"].items()
+                                    if k in ("distance", "speed", "stop", "source")})
             if isinstance(msg.get("arms"), dict):  # the sim viewer's Decoupled arms
                 ctl.arms.request(**{k: v for k, v in msg["arms"].items() if k in ("on", "q", "mask")})
             if msg.get("switch"):
