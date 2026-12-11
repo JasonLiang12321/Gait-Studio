@@ -18,7 +18,7 @@ and 0 m/s. Bottom: the trained policy in the training simulator, and the exporte
 the robot simulator.
 </sub></p>
 
-- [How it works](#how-it-works)
+- [Overview](#overview)
 - [Install](#install)
 - [Quick start](#quick-start)
 - [1. Design a walk](#1-design-a-walk)
@@ -28,6 +28,7 @@ the robot simulator.
 - [5. Run it on the real G1](#5-run-it-on-the-real-g1)
 - [Controls](#controls)
 - [The viewers](#the-viewers)
+- [Go to distance](#go-to-distance)
 - [Limits and troubleshooting](#limits-and-troubleshooting)
 - [For developers](#for-developers)
 
@@ -35,15 +36,14 @@ the robot simulator.
 
 ## Overview
 
-Design **one step**: four key poses (Contact, Down,
-Passing, Up), shaped with sliders such as height, lean, knee lift and arm swing, or by moving individual joints on the robot. The other
-step is its mirror image.
+Design **one step**: four key poses (Contact, Down, Passing, Up), shaped with sliders such
+as height, lean, knee lift and arm swing, or joint by joint. The other step is its mirror.
 
-From that one step, the tool generates the walk at every slower speed, down to standing
-still, and saves it as a **reference file**. A reinforcement-learning policy then learns to
-follow speed and turn commands while moving like the reference. Reliability is rewarded
-above style: the policy is trained not to slip, drift or fidget. The finished policy is
-exported as an ONNX file, and one program runs it both in a simulator and on the real G1.
+From that step the tool generates the walk at every slower speed, down to standing still,
+and saves it as a **reference file**. A reinforcement-learning policy learns to follow speed
+and turn commands while moving like the reference; not slipping, drifting or fidgeting is
+rewarded above style. The policy is exported as ONNX, and one program runs it both in a
+simulator and on the real G1.
 
 ```
  Design            Train              Export            Run
@@ -56,20 +56,17 @@ exported as an ONNX file, and one program runs it both in a simulator and on the
 
 ## Install
 
-You need:
-- Linux.
-- [uv](https://docs.astral.sh/uv/).
-- An NVIDIA GPU for training. Designing a walk and running the simulator don't need one.
+Linux, [uv](https://docs.astral.sh/uv/), and an NVIDIA GPU for training (designing and
+simulating don't need one).
 
 ```bash
 git clone <this repo> && cd <repo>
 uv sync                     # Python 3.12 and every dependency, including the simulator
 ```
 
-Run every command below from the repo root, unless a section says otherwise.
-
-Training logs to [Weights & Biases](https://wandb.ai) by default. Run `uv run wandb login`
-once, or add `--agent.logger tensorboard` to train offline.
+Run commands from the repo root unless a section says otherwise. Training logs to
+[Weights & Biases](https://wandb.ai): run `uv run wandb login` once, or add
+`--agent.logger tensorboard` to train offline.
 
 ---
 
@@ -92,13 +89,9 @@ uv run gait-robot-sim deploy/my_walk                 # terminal 1: simulator, vi
 uv run gait-robot deploy/my_walk --robot sim         # terminal 2: the controller; type keys here
 ```
 
-In terminal 2:
-1. Press `i`.
-2. In the simulator viewer, lower **Elastic Band → Length** until the feet touch the floor.
-3. Press `m`.
-4. Untick **Elastic Band → Enabled**.
-5. Press `e` a few times to set a speed, then hold `w` to walk.
-6. Press `o` to stop.
+In terminal 2: press `i`; in the simulator viewer lower **Elastic Band → Length** until the
+feet touch the floor; press `m`; untick **Elastic Band → Enabled**; press `e` a few times to
+set a speed and hold `w` to walk; `o` stops.
 
 ---
 
@@ -110,13 +103,11 @@ In terminal 2:
 uv run gait-studio [--gait gaits/default.yaml] [--port 8080] [--ui-scale 1.2]
 ```
 
-Open http://localhost:8080. You edit the **left step**. The right step is its mirror and
-follows automatically.
+Open http://localhost:8080. You edit the **left step**; the right step mirrors it.
 
-1. **Start from** one of the walks in `gaits/`. There's default, march, sneak, bouncy,
-   swagger, penguin_waddle, catwalk_strut, nutcracker, race_walk, sumo_stomp, zombie_shamble
-   and more.
-2. Shape it with the **Style** sliders. Each slider changes every pose at once:
+1. **Start from** a walk in `gaits/`: default, march, sneak, bouncy, swagger,
+   penguin_waddle, catwalk_strut, nutcracker, race_walk, sumo_stomp, zombie_shamble and more.
+2. Shape it with the **Style** sliders, each of which changes every pose at once:
 
    | Slider | Range | What it does |
    |---|---|---|
@@ -131,23 +122,19 @@ follows automatically.
    | Step length | 5–70 cm | how far each step goes |
    | Step time | 0.25–1 s | how long each step takes |
 
-   The walk's top speed is step length ÷ step time.
-3. **Optional:** fine-tune single poses. Click a body part and turn its joint rings.
-4. Check the result. **Watch at** plays the walk at any slower speed, down to standing still.
-   **Walk backwards** plays it in reverse. Problems such as joint limits or jerky joints show
-   up in red on the phase bar, with the joint named.
-5. **File → Save as…** keeps the design as a `.yaml`. **⬇ Export for training…** writes the
-   reference file, `exports/<walk>.npz`.
+   Top speed = step length ÷ step time.
+3. **Optional:** click a body part and turn its joint rings to fine-tune single poses.
+4. **Check it.** **Watch at** plays any slower speed, down to standing; **Walk backwards**
+   plays it in reverse. Joint limits and jerky joints show in red on the phase bar.
+5. **File → Save as…** keeps the `.yaml`; **⬇ Export for training…** writes
+   `exports/<walk>.npz`. **Open…** also reads an exported `.npz` back.
 
-Two options are on by default. **Auto step time** slows the step down when a joint would
-move too fast. **Lock planted feet** keeps the standing foot fixed on the floor.
+**Auto step time** (slows the step when a joint would move too fast) and **Lock planted
+feet** are on by default.
 
-**Open…** also accepts an exported `.npz`, so you can edit the walk inside it again.
-
-**How slower speeds are made:** slower walking takes shorter *and* slower steps, as
-people's does, with the feet kept planted and the style kept. Below 0.3 m/s the walk fades
-into the standing pose. Turning in place and walking backwards are generated from the same
-step. A separate document will explain this in detail.
+Slower speeds take shorter *and* slower steps, as people do, with the feet planted and the
+style kept; below 0.3 m/s the walk fades into standing. Turning in place and walking
+backwards come from the same step.
 
 ---
 
@@ -159,45 +146,33 @@ step. A separate document will explain this in detail.
 uv run gait-roa --reference exports/<walk>.npz
 ```
 
-This trains the policy in three stages, one after the other. Each stage writes its own run
-folder in `logs/rsl_rl/gait_style_<walk>/`.
+Three runs, one after the other, each in its own folder under `logs/rsl_rl/gait_style_<walk>/`:
 
-| Stage | Run folder | Iterations | What happens |
+| Run | Folder | Iterations | What happens |
 |---|---|---|---|
-| teacher | `<date>_roa_teacher` | 6000 | learns the walk with perfect information from the simulator, under random physics, pushes and delays |
-| distill | `<date>_roa_distill` | 1000 | a *student* that sees only what the real robot can sense learns to copy the teacher |
+| teacher | `<date>_roa_teacher` | 6000 | learns the walk with perfect simulator information, under random physics, pushes and delays |
+| distill | `<date>_roa_distill` | 1000 | a *student* that sees only what the real robot senses learns to copy the teacher |
 | fine-tune | `<date>_roa_finetune` | 4000 | the student keeps training on its own |
 
-The result is the last checkpoint of the fine-tune run, `model_3999.pt`. That's the one
-to export.
+Export the fine-tune run's last checkpoint, `model_3999.pt`.
 
-**Useful options:**
-- `--teacher-iters N`, `--distill-iters N`, `--finetune-iters N` change the stage lengths.
-- `--teacher PATH` or `--student PATH` reuse a finished stage and skip it.
-- Any other option is passed to mjlab's trainer, for example `--env.scene.num-envs 4096`
-  or `--gpu-ids 1`.
+- `--teacher-iters N`, `--distill-iters N`, `--finetune-iters N` change the run lengths.
+- `--teacher PATH` / `--student PATH` reuse a finished run and skip it.
+- Other options go to mjlab's trainer, e.g. `--env.scene.num-envs 4096`, `--gpu-ids 1`.
 
-**What it learns.** The commands cover:
-- forward speed from standing still up to the walk's top speed;
-- backwards up to half of that, and at most 0.5 m/s;
-- turning up to 0.5 rad/s, also in place.
+Commands cover forward speed from 0 to the walk's top speed, backwards up to half of that
+(at most 0.5 m/s), and turning up to 0.5 rad/s, also in place.
 
-**Check a policy** before exporting it:
+**Check a policy** before exporting (`GAIT_ROA_STAGE=student` marks a student checkpoint):
 
 ```
 GAIT_ROA_STAGE=student uv run gait-eval --reference exports/<walk>.npz --checkpoint <model.pt>
-```
-
-For each speed band it prints the speed and turn the policy reached, falls, how far it was
-from the style, foot slip and drift while standing. The table is also saved as JSON next to
-the checkpoint.
-
-`GAIT_ROA_STAGE=student` tells the tool that the checkpoint is a student. To watch a policy
-in the training simulator, use `gait-play`:
-
-```
 GAIT_ROA_STAGE=student uv run gait-play --reference exports/<walk>.npz --viewer viser --checkpoint-file <model.pt>
 ```
+
+`gait-eval` prints, per speed band, the speed and turn reached, falls, distance from the
+style, foot slip and drift (also saved as JSON next to the checkpoint). `gait-play` shows it
+in the training simulator.
 
 ---
 
@@ -208,47 +183,22 @@ uv run gait-export --reference exports/<walk>.npz --checkpoint <model.pt>   # �
 uv run gait-deploy-check deploy/<walk>
 ```
 
-`gait-export` writes a folder that holds everything the robot side needs:
-
 | File | Contents |
 |---|---|
 | `policy.onnx` | the policy network |
-| `policy.yaml` | joint order, gains, default pose, limits, speed range, and the source checkpoint |
-| `robot.mjb` | the robot model for the simulator |
+| `policy.yaml` | joint order, gains, default pose, limits, speed range, source checkpoint |
+| `robot.mjb` | the robot model, for the simulator and leg odometry |
 | `trace.npz` | a short recorded drive from training, for the check |
 | `<walk>.npz` | the reference, for the simulator's reference ghost |
 
-`gait-deploy-check` replays the recorded drive through the robot-side program. It checks
-that every input and output matches training. **Run it after every export.** It exits with
-an error if anything differs.
+`gait-deploy-check` replays the recorded drive through the robot-side program and fails if
+any input or output differs from training. **Run it after every export.**
 
-Every folder in `deploy/` is a policy. The viewers can switch between them while the program
-runs.
+Every folder in `deploy/` is a policy; the viewers can switch between them while running.
 
 ---
 
 ## 4. Try it in the simulator
-
-### Scripted test, no keyboard needed
-
-```
-uv run gait-robot-sim2sim deploy/<walk> [--viewer 8095]
-```
-
-This hangs the robot on a simulated gantry, starts the policy and releases it. Then it drives
-a fixed route:
-- stand;
-- walk at 0.3, 0.6 and 0.85 m/s;
-- turn while walking;
-- stop;
-- turn in place;
-- walk backwards.
-
-For each part it prints the speed and turn reached, sideways drift, foot slip, steps per
-second and falls. `gait-sim2sim` runs the same route in the training simulator too, for
-comparison.
-
-### Drive it yourself
 
 ![The robot simulator](docs/media/deploy_sim_gantry.png)
 
@@ -257,20 +207,15 @@ uv run gait-robot-sim deploy/<walk>                # terminal 1: the simulator, 
 uv run gait-robot deploy/<walk> --robot sim        # terminal 2: the controller; type keys here
 ```
 
-The simulator works like the real robot: the robot starts hanging from a gantry, and the
-controller is a separate program. Follow the [session order](#session-order) and the
-[controls](#controls).
+The simulator behaves like the real robot: the robot starts on a gantry and the controller
+is a separate program. Follow the [session order](#session-order).
 
-The simulator's viewer has these folders:
-
-| Folder | Use |
+| Simulator viewer folder | Use |
 |---|---|
 | **Elastic Band** | the gantry: **Length** lowers the robot, untick **Enabled** to release it |
 | **Reset** | hangs the robot on the gantry again |
-| **Policy** | the speed bar; **Show reference gait** draws the designed walk as a ghost over the robot; **Deploy → Switch** changes to another policy in `deploy/` |
-
-The controller opens a second viewer on http://localhost:8091. See
-[The viewers](#the-viewers).
+| **Policy** | the speed bar; **Show reference gait** draws the designed walk as a ghost; **Switch** changes policy |
+| **Go to distance** | as in the policy viewer, plus the distance really walked ([Go to distance](#go-to-distance)) |
 
 ---
 
@@ -279,13 +224,11 @@ The controller opens a second viewer on http://localhost:8091. See
 > **Not yet tested on a real robot.** Start on the gantry, and keep a hand on the stop key
 > (`o`, or R2 on the remote).
 
-**Before you start:**
-- The robot is powered on and hanging on the gantry.
-- The robot reports **mode_machine 5**. The program refuses to start otherwise.
-- The stock rubber hands are fitted.
+Before you start: the robot is on and hanging on the gantry, reports **mode_machine 5**
+(the program refuses otherwise), and has the stock rubber hands.
 
-The controller runs on the G1's onboard computer (the Jetson). That computer uses its own
-Python 3.10 environment in `robot/`, because the G1's SDK only supports Python 3.10.
+The controller runs on the G1's Jetson, in its own Python 3.10 environment in `robot/` (the
+G1's SDK only supports 3.10).
 
 **Once, set up the Jetson:**
 
@@ -299,28 +242,26 @@ uv sync --extra g1
 uv run --extra g1 python -c "from gait_robot.g1 import load_dds_libs; load_dds_libs(); import unitree_interface; print('OK')"
 ```
 
-The robot's SDK comes from [robot/third_party/](robot/third_party/) and installs with
-`uv sync --extra g1`. Don't `pip install unitree-interface`: the package of that name on
-PyPI is a different one.
+The SDK installs from [robot/third_party/](robot/third_party/). Don't
+`pip install unitree-interface`: the PyPI package of that name is a different one.
 
 **Run, on the Jetson:**
 
 ```bash
 cd <repo>/robot
 uv run --extra g1 gait-robot ../deploy/<walk> --robot g1
-uv run --extra g1 gait-robot ../deploy/<walk> --robot g1 --remote --record run.npz   # drive with the Unitree remote, record every step
+uv run --extra g1 gait-robot ../deploy/<walk> --robot g1 --remote --record run.npz   # Unitree remote, record every step
 ```
 
-At startup the program takes over from Unitree's own controller. The motors start limp
-(**damp**). To run from a PC wired to the robot instead, add `--interface <name>`: the
-network interface on 192.168.123.x (`ip -4 -br addr`).
+The program takes over from Unitree's controller at startup; the motors start limp
+(**damp**). From a PC wired to the robot, add `--interface <name>` (the interface on
+192.168.123.x, see `ip -4 -br addr`).
 
 ---
 
 ## Controls
 
-The keys are the same in the simulator and on the real robot. Type them in the terminal
-running `gait-robot`.
+The same keys in the simulator and on the robot, typed in the `gait-robot` terminal.
 
 | Key | Remote (`--remote`) | Does |
 |---|---|---|
@@ -338,84 +279,98 @@ running `gait-robot`.
 
 1. `i` while the robot hangs.
 2. Lower the robot until its feet carry its weight.
-3. Check the policy viewer: the drawn robot matches the real one, the gravity arrow points
-   straight down, and the checks are green.
+3. In the policy viewer: the drawn robot matches the real one, the gravity arrow points
+   straight down, the checks are green.
 4. `m`, and wait for "Ramp done".
 5. Release the gantry.
-6. `e` to set a speed, then hold `w` to walk.
+6. `e` to set a speed, then hold `w`.
 
 ### Stopping
 
-- `o` makes the robot go limp, so it sags. Once it's off the gantry, this is the stop.
-- `i` holds the standing pose. That's fine on the gantry, but on the floor the robot can't
-  balance in it and falls.
-- **Automatic stop:** the program goes limp on its own when any of these happens:
-  - a joint moves faster than 12 rad/s, which is flailing (normal walking peaks around
-    8 rad/s);
-  - the control loop stalls for more than 0.1 s;
-  - the robot's state stops arriving.
-- **`m` is refused** while the robot is tilted more than 30°.
+- `o` makes the robot go limp. Off the gantry, this is the stop.
+- `i` holds the standing pose: fine on the gantry, but on the floor the robot can't balance
+  in it and falls.
+- The program goes limp on its own when a joint moves faster than 12 rad/s (flailing; normal
+  walking peaks near 8), the control loop stalls for more than 0.1 s, or the robot's state
+  stops arriving. `m` is refused while the robot is tilted more than 30°.
 
 ### Keys from the browser
 
-In a terminal, a held key stops repeating when you press another one. Letting go of `a`
-while still holding `w` stops the robot, and you have to press `w` again. To avoid this,
-drive from a browser instead:
-1. Tick *Keyboard teleop in the browser* in either viewer.
-2. Click the 3D view, then use the same keys.
-
-If the browser tab loses focus or the connection drops, all keys are released and the robot
-stops.
+A terminal stops repeating a held key when you press another, so letting go of `a` while
+holding `w` stops the robot. To avoid this, tick *Keyboard teleop in the browser* in either
+viewer, click the 3D view, and use the same keys. If the tab loses focus or the connection
+drops, all keys are released and the robot stops.
 
 ---
 
 ## The viewers
 
-**The simulator viewer** (http://localhost:8090) shows the simulated robot. See
-[Drive it yourself](#drive-it-yourself).
+**The simulator viewer** (http://localhost:8090): see [the simulator](#4-try-it-in-the-simulator).
 
 **The policy viewer** (http://localhost:8091) comes from `gait-robot`, in the simulator and
-on the real robot. It shows what the policy *sees*, so you can tell whether it's being fed
-the right data:
+on the robot. It shows what the policy *sees*, so you can tell whether it is fed the right
+data:
 
 | Shows | What to look for |
 |---|---|
 | **Robot** | Drawn only from the joint sensors and the IMU. It should look like the real robot. |
 | **Orange arrow** | Gravity as the policy sees it. It should point **straight down**. |
-| **Blue ghost** ("Show the policy's target") | The pose the policy asks for. Before `m`, the policy already runs, but nothing is sent: you see what it would do. |
+| **Blue ghost** ("Show the policy's target") | The pose the policy asks for. Before `m` the policy already runs without sending anything, so you see what it would do. |
 | **Checks** (green / orange / red) | tilt, gyro, joint limits, action size, late or missing data |
-| **Buttons** | Init, Policy, Damp, speed and turn, the same as the keys |
+| **Buttons** | Init, Policy, Damp, speed and turn, as the keys |
 | **Policy** (folder) | switch to another policy in `deploy/` |
+| **Go to distance** (folder) | walk a set distance, see below |
 | **Timing**, **Joints** (folders) | control-loop timing; each joint's action and speed |
 
-On the real robot, `gait-robot` prints one `viewer: http://<ip>:8091` line for each of the
-Jetson's network addresses. Open the one on your network, or tunnel it:
-`ssh -L 8091:localhost:8091 -L 8092:localhost:8092 <user>@<jetson-ip>`. The browser keys use
-port 8092.
+On the robot, `gait-robot` prints a `viewer: http://<ip>:8091` line per network address.
+Open the one on your network, or tunnel:
+`ssh -L 8091:localhost:8091 -L 8092:localhost:8092 <user>@<jetson-ip>` (8092 carries the
+browser keys). `--no-viewer` turns the viewer off.
 
-`--no-viewer` turns the policy viewer off.
+---
+
+## Go to distance
+
+The **Go to distance** folder (both viewers) walks a set distance straight ahead, closed
+loop: enter a distance in metres (negative walks backwards) and a top speed, press
+**Execute**. It steers back onto the line it started on and brakes as it nears the goal
+(in simulation it stops within ~5 cm at 0.3 m/s, ~10 cm at 0.7 m/s). Any key, button or stick takes over; **Stop**, a mode
+change or a policy switch cancels it. The policy must be running (`m`).
+
+The **Odometry** dropdown picks what it measures distance with, at any time:
+
+- **leg odometry** (default): kinematics of the planted foot plus the IMU's heading. No
+  extra hardware; drifts a few centimetres per metre, more if the feet slip.
+- **a DDS topic**, for a robot stack that already estimates its pose (e.g. lidar SLAM).
+  `gait-robot` subscribes to `--odom-topic` (default `/g1/odom`, `none` to disable) on
+  `--odom-domain-id` (default `ROS_DOMAIN_ID`, else 0), optionally on `--odom-interface`.
+  The topic is read straight off DDS, with no ROS install, and must be a ROS 2
+  **`nav_msgs/msg/Odometry`**: only `pose.pose.position` x / y and the yaw of
+  `pose.pose.orientation` are used, in a fixed frame such as `odom` or `map`. If no message
+  arrives for 0.5 s, a running go-to stops. This needs `cyclonedds`: on the Jetson it comes
+  with `--extra g1`; in the root environment add `uv run --with cyclonedds ...`.
+
+To check a topic, `uv run --extra g1 python -m gait_robot.ros_odom --topic /g1/odom` (in
+`robot/`) prints its rate and pose. To try the topic path in the simulator, start both
+programs with `uv run --with cyclonedds` and add `--publish-odom /g1/odom` to
+`gait-robot-sim`: it publishes the simulated robot's true pose there.
 
 ---
 
 ## Limits and troubleshooting
 
-**Limits:**
-- **Movement:** forward, backwards and turning only. No sideways walking.
-- **Speed:** forward speed tops out at the designed speed.
-- **Physics:** the designed walk isn't checked for balance or motor torque. The policy
-  learns what's physically possible, so an extreme style may come out toned down.
-- **Crouch:** below about 60 cm pelvis height, the ankles reach their limit. The studio
-  warns you.
-- **Slip:** the simulator slips less than training does, so it can't predict slip on a
-  real floor.
-- **Re-export after code changes:** an exported `.npz` is a snapshot. After the
-  walk-generation code changes, export the walk again before training.
-
-**Running a second simulator.** The simulator and controller talk over ports 5690–5694.
-To run a second pair next to the first:
-1. Put the same `GAIT_LINK_PORT=<base>` (for example 5790) in front of both commands.
-2. Give the simulator another `--port` and `--keys-port`.
-3. Give `gait-robot` another `--viewer-port`.
+- **Movement:** forward, backwards and turning only; no sideways walking. Forward speed tops
+  out at the designed speed.
+- **Physics:** the design isn't checked for balance or torque. The policy learns what's
+  possible, so an extreme style may come out toned down.
+- **Crouch:** below about 60 cm pelvis height the ankles hit their limit; the studio warns.
+- **Slip:** the simulator slips less than training does, so it can't predict slip on a real
+  floor.
+- **Re-export after code changes:** an exported `.npz` is a snapshot; export the walk again
+  after the walk-generation code changes.
+- **A second simulator:** the simulator and controller talk on ports 5690–5694. For a second
+  pair, put the same `GAIT_LINK_PORT=<base>` (e.g. 5790) before both commands, and give the
+  simulator another `--port` / `--keys-port` and `gait-robot` another `--viewer-port`.
 
 ---
 
@@ -429,20 +384,21 @@ To run a second pair next to the first:
 | `gait_studio/engine.py` | one step → the walk at any speed |
 | `gait_studio/gait.py` | the `gait.yaml` format |
 | `gait_studio/export.py`, `reference.py` | writes the reference `.npz`; reads it in training (torch) |
-| `gait_studio/rl/task.py` | the training environment (built on mjlab's G1 velocity task): commands, rewards |
+| `gait_studio/rl/task.py` | the training environment (mjlab's G1 velocity task): commands, rewards |
 | `gait_studio/rl/style_rewards.py`, `trust_rewards.py` | style and reliability rewards |
-| `gait_studio/rl/sim2real.py`, `roa.py` | randomised physics and delays; the three training stages |
-| `gait_studio/rl/cli.py`, `evaluate.py`, `export.py`, `sim2sim.py` | gait-train, gait-roa, gait-play, gait-eval, gait-export, gait-sim2sim |
+| `gait_studio/rl/sim2real.py`, `roa.py` | randomised physics and delays; teacher / distill / fine-tune |
+| `gait_studio/rl/cli.py`, `evaluate.py`, `export.py` | gait-train, gait-roa, gait-play, gait-eval, gait-export |
 | `robot/gait_robot/runtime.py` | the 50 Hz control loop, policy inputs, modes and safety stops |
 | `robot/gait_robot/robot.py`, `viewer.py`, `switch.py` | gait-robot, its viewer, policy switching |
+| `robot/gait_robot/odometry.py`, `ros_odom.py` | leg odometry, go to distance, the DDS odometry topic |
 | `robot/gait_robot/g1.py` | the real G1 connection |
 | `robot/gait_robot/sim.py`, `link.py` | gait-robot-sim and its link to the controller |
-| `robot/gait_robot/check.py`, `sim2sim.py` | gait-deploy-check, gait-robot-sim2sim |
+| `robot/gait_robot/check.py` | gait-deploy-check |
 | `gaits/` | saved walks |
 | `exports/`, `deploy/`, `logs/` | references, robot exports and training runs (all git-ignored) |
 
-`gait-train --reference <npz> [mjlab options]` trains a single stage. It's mainly for
-experiments, because its policy uses simulator-only information and can't run on the robot.
+`gait-train --reference <npz> [mjlab options]` trains a single run whose policy uses
+simulator-only information, so it can't run on the robot; it's for experiments.
 
 ```
 uv run pytest                    # repo root
@@ -451,18 +407,11 @@ cd robot && uv run pytest        # robot side (a fake SDK, no robot needed)
 
 ### The reference file (`exports/<walk>.npz`)
 
-It holds a full-body pose for every speed (0.01 m/s apart, up to the top speed) at 200
-points of the gait cycle:
-- joint angles and velocities;
-- pelvis position, orientation and velocity;
-- 13 key bodies relative to the pelvis.
-
-It also holds:
-- the contact timing for each speed;
-- a stepping-in-place cycle for turning;
-- the source `gait_yaml` with its SHA-256.
-
-Values are in the walking frame: x forward, y left, z up, with the floor at z = 0.
+A full-body pose for every speed (0.01 m/s apart, up to the top speed) at 200 points of the
+gait cycle: joint angles and velocities; pelvis position, orientation and velocity; 13 key
+bodies relative to the pelvis. Also the contact timing per speed, a stepping-in-place cycle
+for turning, and the source `gait_yaml` with its SHA-256. Walking frame: x forward, y left,
+z up, floor at z = 0.
 
 ```python
 from gait_studio.reference import Reference
@@ -492,19 +441,17 @@ motion:
 
 ### The robot side
 
-`robot/` is its own package (`gait_robot`). It runs on Python 3.10, because the G1's SDK
-needs it. The main environment installs it too, without the SDK, so the simulator commands
-run from the repo root.
+`robot/` is its own package (`gait_robot`) on Python 3.10, for the G1's SDK. The main
+environment installs it too, without the SDK, so the simulator commands run from the repo
+root.
 
-Every 20 ms, `runtime.run` does four things:
-1. Reads the robot's state: joint positions and velocities, IMU orientation and gyro.
-2. Builds the policy's input: the last 17 readings of the sensors and of the policy's own
-   actions, plus the command and the gait phase. That's 1586 numbers, in `policy.yaml`
-   order.
-3. Runs the ONNX policy.
-4. Sends joint targets with the gains in `policy.yaml`. The motor drivers run the PD loop.
+Every 20 ms, `runtime.run`:
+1. reads the robot's state: joint positions and velocities, IMU orientation and gyro;
+2. builds the policy input: the last 17 readings of the sensors and of the policy's own
+   actions, plus the command and the gait phase (1586 numbers, in `policy.yaml` order);
+3. runs the ONNX policy;
+4. sends joint targets with the gains in `policy.yaml`; the motor drivers run the PD loop.
 
-The real robot and the simulator plug in as backends with the same `read` / `send`
-interface. The real robot's is [g1.py](robot/gait_robot/g1.py). The simulator's is
-[link.py](robot/gait_robot/link.py), which talks to [sim.py](robot/gait_robot/sim.py) over
-ZMQ.
+The real robot ([g1.py](robot/gait_robot/g1.py)) and the simulator
+([link.py](robot/gait_robot/link.py), ZMQ to [sim.py](robot/gait_robot/sim.py)) plug in
+as backends with the same `read` / `send` interface.
