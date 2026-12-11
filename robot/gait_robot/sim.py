@@ -18,7 +18,8 @@ Its "Keyboard teleop in the browser" sends this window's keys to gait-robot (as 
 own viewer does; browser_keys.py). "Policy (gait-robot)" shows gait-robot's speed bar and
 draws the reference gait at the policy's gait clock as a ghost over the robot (sim_overlay.py;
 the export's reference is found automatically, or --reference), and switches gait-robot to
-another export under the same deploy folder (Switch: link.py's policy_ctl).
+another export under the same deploy folder (Switch: link.py's policy_ctl). "Decoupled arms
+(WBC)" sends its checkbox and arm sliders to gait-robot the same way (runtime.ArmOverride).
 --record saves the ground truth (pelvis pose, feet) at 50 Hz when the program stops.
 """
 
@@ -147,6 +148,8 @@ def serve(export_dir: Path, viewer_port: int | None, noslip: int | None = None,
                 for name in gui.switch_requests():  # (sent from this loop: zmq is one-thread)
                     if not link.policy_request(switch=name):
                         print(f"switch to {name}: gait-robot is not connected")
+                for msg in gui.arm_requests():
+                    link.policy_request(arms=msg)
             sim.step()
             k += 1
             link.publish(k, *sim.state())
@@ -204,6 +207,16 @@ class _Viewer:
             from gait_robot.sim_overlay import PolicyPanel
 
             self.policy = PolicyPanel(self.server, sim.m, mujoco, export_dir, reference)
+            import threading
+
+            import yaml
+
+            from gait_robot.arm_panel import ArmPanel, from_policy_yaml
+
+            self._arm_lock = threading.Lock()
+            self._arm_msgs: list[dict] = []
+            cfg = yaml.safe_load((Path(export_dir) / "policy.yaml").read_text())
+            self.arm_panel = ArmPanel(gui, *from_policy_yaml(cfg), send=self._arms)
         self._shown = (sim.band_on, sim.band_len)
         print(f"viewer: http://localhost:{port}")
 
@@ -219,6 +232,18 @@ class _Viewer:
         elif (s.band_on, s.band_len) != self._shown:
             self.enabled.value, self.length.value = s.band_on, s.band_len
         self._shown = (s.band_on, s.band_len)
+
+    def _arms(self, **msg) -> None:
+        with self._arm_lock:
+            self._arm_msgs.append(msg)
+
+    def arm_requests(self) -> list[dict]:
+        """Decoupled-arms changes from the sliders, for the simulator's loop to send."""
+        if not hasattr(self, "_arm_lock"):
+            return []
+        with self._arm_lock:
+            out, self._arm_msgs = self._arm_msgs, []
+        return out
 
     def switch_requests(self) -> list[str]:
         return self.policy.take_requests() if self.policy is not None else []

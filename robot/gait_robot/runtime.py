@@ -347,6 +347,98 @@ class Perf:
             self._sums = {}
 
 
+ARM_KEYS = ("shoulder", "elbow", "wrist")
+ARM_RATE = 2.0  # rad/s: the most a decoupled arm target moves
+ARM_BLEND_S = 1.0  # s to hand the arms over (policy -> sliders) and back
+
+
+def arm_joints(joint_names) -> list[int]:
+    """The 14 arm joints (shoulder, elbow, wrist), in policy order."""
+    return [i for i, n in enumerate(joint_names) if any(k in n for k in ARM_KEYS)]
+
+
+class ArmOverride:
+    """Decoupled arms (a simple decoupled whole-body control): in policy mode the arm joints'
+    targets come from the viewer's sliders instead of the policy. The policy itself runs
+    unchanged: same observations (it measures the arms wherever they are), its own actions.
+
+    request(on, q) is thread-safe (the viewers call it); apply() runs in the control loop:
+    the hand-over weight moves 0 <-> 1 over ARM_BLEND_S, the arm target moves toward the
+    sliders at most ARM_RATE rad/s, clipped to the joint limits."""
+
+    def __init__(self, policy: DeployPolicy):
+        import threading
+
+        names = list(getattr(policy, "joint_names", ()))  # (none: no arms to take)
+        self.idx = np.array(arm_joints(names), int)
+        self.names = [names[i] for i in self.idx]
+        self.lo, self.hi = policy.q_min[self.idx], policy.q_max[self.idx]
+        self.want = np.asarray(policy.default_pos, float)[self.idx].copy()  # the sliders
+        self.cur: np.ndarray | None = None  # the arm target sent (rate-limited)
+        self.on = False
+        self.mask = False  # show the policy its own arm targets instead of the measured arms
+        self.weight = 0.0
+        self._lock = threading.Lock()
+
+    def request(self, on: bool | None = None, q=None, mask: bool | None = None) -> None:
+        """on: decouple the arms or give them back; q: {joint name: rad} (or all, in order);
+        mask: the policy sees its own arm targets, not the measured arms (masked())."""
+        with self._lock:
+            if on is not None:
+                self.on = bool(on)
+            if mask is not None:
+                self.mask = bool(mask)
+            if q is not None:
+                if isinstance(q, dict):
+                    for n, v in q.items():
+                        if n in self.names:
+                            self.want[self.names.index(n)] = float(v)
+                else:
+                    self.want[:] = np.asarray(q, float)
+                self.want[:] = np.clip(self.want, self.lo, self.hi)
+
+    def restart(self) -> None:
+        """Entering policy mode: the hand-over starts again from the policy's arms."""
+        self.weight, self.cur = 0.0, None
+
+    def apply(self, q: np.ndarray, dt: float) -> np.ndarray:
+        if not len(self.idx):
+            return q
+        with self._lock:
+            on, want = self.on, self.want.copy()
+        step = dt / ARM_BLEND_S
+        self.weight = min(self.weight + step, 1.0) if on else max(self.weight - step, 0.0)
+        pol = q[self.idx]
+        if self.cur is None or self.weight == 0.0:
+            self.cur = pol.copy()  # follow the policy while handed back
+            if self.weight == 0.0:
+                return q
+        self.cur = self.cur + np.clip(want - self.cur, -ARM_RATE * dt, ARM_RATE * dt)
+        out = q.copy()
+        out[self.idx] = np.clip(pol + self.weight * (self.cur - pol), self.lo, self.hi)
+        return out
+
+    def masked(self, s: RobotState, policy_q: np.ndarray | None) -> RobotState:
+        """What the policy is shown with the mask on: the arm joints where it last wanted them
+        (its own target, policy_q) at rest, blended in with the hand-over weight -- arm
+        poses it never saw in training otherwise throw its legs off. The guard, the viewer
+        and the recording keep the measured state."""
+        with self._lock:
+            mask = self.mask
+        if not mask or self.weight == 0.0 or policy_q is None or not len(self.idx):
+            return s
+        w, i = self.weight, self.idx
+        pos, vel = np.array(s.joint_pos, float), np.array(s.joint_vel, float)
+        pos[i] += w * (np.asarray(policy_q, float)[i] - pos[i])
+        vel[i] *= 1.0 - w
+        return RobotState(pos, vel, s.quat, s.gyro)
+
+    def status(self) -> dict:
+        with self._lock:
+            return {"on": self.on, "mask": self.mask, "weight": self.weight,
+                    "want": self.want.tolist()}
+
+
 class Controller:
     """damp / init / policy around a DeployPolicy. Starts in "damp". Entering "policy"
     ramps first (self.ramp counts RAMP_STEPS down to 0).
@@ -373,6 +465,7 @@ class Controller:
         self.tripped: str | None = None  # the guard's last reason (for the log / viewer)
         self.trip_new = False  # tripped on the last step
         self.perf = Perf()  # the loop's timing breakdown (as ~/sim2real's perf_dict)
+        self.arms = ArmOverride(policy)  # decoupled arms (the viewers' sliders)
 
     def set_mode(self, mode: str, s: RobotState) -> None:
         if mode not in ("damp", "init", "policy"):
@@ -387,6 +480,7 @@ class Controller:
             p = self.policy
             self.ramp_from = self.sent or (np.array(s.joint_pos, float), 0 * p.kp, p.kd)
             self.ramp = RAMP_STEPS
+            self.arms.restart()
         else:
             self._preview_fresh = True  # the preview starts over, as an episode would
         self.mode = mode
@@ -441,7 +535,8 @@ class Controller:
         if self.mode == "policy":
             ramping = self.ramp > 0
             with self.perf.time("observe"):
-                self.obs = p.observe(s, Input() if ramping else inp)  # speed 0 while ramping
+                seen = self.arms.masked(s, self.policy_q)  # (decoupled arms, mask on)
+                self.obs = p.observe(seen, Input() if ramping else inp)  # speed 0 while ramping
             with self.perf.time("policy"):
                 self.action = p.act(self.obs)
             self.policy_q = q = p.target(self.action)
@@ -451,7 +546,7 @@ class Controller:
                 q0, kp0, kd0 = self.ramp_from
                 q, kp, kd = (q0 + a * (q - q0), kp0 + a * (kp - kp0), kd0 + a * (kd - kd0))
                 self.ramp -= 1
-            return q, kp, kd
+            return self.arms.apply(q, p.dt), kp, kd
         if self.preview:
             self._preview(s)
         if self.mode == "init":

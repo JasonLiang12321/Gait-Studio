@@ -22,6 +22,9 @@ let go of a / d with w still down and the robot stops (press w again). The viewe
 "Keyboard teleop in the browser" takes the same keys from the browser, without that limit
 (browser_keys.py).
 
+The viewers' "Decoupled arms (WBC)" folder hands the arm joints to sliders while the policy
+keeps the legs (runtime.ArmOverride).
+
 The viewer's Policy folder (and gait-robot-sim's) switches to another export under the same deploy folder (switch.py:
 commands 0, the robot brought to a stand, the new policy ramped in).
 
@@ -268,7 +271,7 @@ def main() -> None:
         if a.robot == "g1":  # on the robot: its own addresses, to open from the laptop
             hosts = [ip for _, ip in local_ips()] or None
         viewer = Viewer(a.export_dir, pol, a.viewer_port, remote=a.remote, hosts=hosts,
-                        switcher=switcher)
+                        switcher=switcher, arms=ctl.arms)
     inputs = Remote(backend) if a.remote else Keyboard()
     switcher.events = Events(inputs, viewer)  # commands 0 while switching
     events = switcher
@@ -281,6 +284,8 @@ def main() -> None:
 
     def on_step(t, s, c):
         for msg in requests() if requests is not None else ():
+            if isinstance(msg.get("arms"), dict):  # the sim viewer's Decoupled arms
+                ctl.arms.request(**{k: v for k, v in msg["arms"].items() if k in ("on", "q", "mask")})
             if msg.get("switch"):
                 why = switcher.request(msg["switch"])
                 if why:

@@ -17,6 +17,8 @@ it, and whether the inputs look sane -- in the browser (http://localhost:8091).
   guard's last trip (runtime.Controller) -- green, orange, red.
 - Policy: which export is running; pick another under the same deploy folder and Switch
   (switch.py: commands 0, brought to a stand, the new one ramped in). Orange while switching.
+- Decoupled arms (WBC): a checkbox and one slider per arm joint; the arms follow the
+  sliders, the legs and waist the policy (runtime.ArmOverride, arm_panel.py).
 - Controls: the same as the keys (Init / Policy / Damp, walk / walk back, set speed, turn),
   and a green speed bar: the commanded speed, a tick at the set speed, full width the top
   speed; orange, with "BACK CAP", when walking backwards is held at max_back_speed.
@@ -129,13 +131,14 @@ class Viewer:
     `__call__(t)` is an events source like the keyboard's: (mode, Input, source)."""
 
     def __init__(self, export_dir: Path, policy, port: int, remote: bool = False,
-                 hosts: list[str] | None = None, switcher=None):
+                 hosts: list[str] | None = None, switcher=None, arms=None):
         import mujoco
         import viser
 
         self.mj = mujoco
         self.pol = policy
         self.switcher = switcher
+        self.arms = arms  # runtime.ArmOverride: the "Decoupled arms" sliders
         if switcher is not None:
             switcher.on_switch.append(lambda p: setattr(self, "pol", p))
         m = self.m = mujoco.MjModel.from_binary_path(str(Path(export_dir) / "robot.mjb"))
@@ -431,6 +434,12 @@ class Viewer:
             turn.on_click(lambda e: self._set(turn=e.target.value))
             if self.keys is not None:
                 add_teleop(self.server, self.keys.port)
+        if self.arms is not None:
+            from gait_robot.arm_panel import ArmPanel
+
+            a = self.arms
+            self.arm_panel = ArmPanel(gui, a.names, a.lo, a.hi, self.pol.default_pos[a.idx],
+                                      send=a.request)
         self.show_ghost = gui.add_checkbox("Show the policy's target (blue)", initial_value=False)
         with gui.add_folder("Status"):
             self.panel = gui.add_html(f"<div style='{FONT}'>waiting for the robot</div>")
